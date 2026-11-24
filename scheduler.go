@@ -17,6 +17,8 @@ const (
 	verifyGrace   = 3 * time.Minute  // server báo reset cũ quá ngần này thì coi là phiên chưa mở và gửi lại
 	verifyTimeout = 10 * time.Minute // không có số mới từ server quá ngần này thì bỏ cuộc, không gửi lại
 	maxRePings    = 3                // số lần gửi lại tối đa cho mỗi lần mở phiên
+
+	startupRefreshTimeout = 20 * time.Second // chờ tối đa khi lấy số từ server lúc khởi động (mạng có thể chưa lên sau khi bật máy)
 )
 
 // ResetSource là nguồn giờ reset phiên 5h do server báo (UsageClient).
@@ -106,6 +108,7 @@ func (s *Scheduler) NextPing() time.Time {
 func (s *Scheduler) Run(ctx context.Context) {
 	log := moduleLog("scheduler")
 	log.Info("scheduler bắt đầu", "last_ping", s.store.LastPing().Format(time.RFC3339))
+	s.refreshAtStartup(ctx)
 	ticker := time.NewTicker(checkInterval)
 	defer ticker.Stop()
 	for {
@@ -125,6 +128,21 @@ func (s *Scheduler) Run(ctx context.Context) {
 		case <-ticker.C:
 		}
 	}
+}
+
+// refreshAtStartup lấy giờ reset thật từ server trước lần kiểm tra đầu tiên. Nếu không, lúc mới bật máy
+// scheduler chỉ biết lastPing và có thể gửi thừa (đã có phiên) hoặc chờ sai giờ. Lỗi thì dùng lastPing như cũ.
+func (s *Scheduler) refreshAtStartup(ctx context.Context) {
+	s.mu.Lock()
+	src := s.reset
+	s.mu.Unlock()
+	if src == nil {
+		return
+	}
+	rctx, cancel := context.WithTimeout(ctx, startupRefreshTimeout)
+	defer cancel()
+	snap := src.Refresh(rctx)
+	moduleLog("scheduler").Info("đã lấy usage lúc khởi động", "reset", src.FiveHourReset().Format(time.RFC3339), "note", snap.Note)
 }
 
 var errBusy = errors.New("đang có một lần gửi khác chạy")

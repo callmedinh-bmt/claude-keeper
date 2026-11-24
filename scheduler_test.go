@@ -203,3 +203,18 @@ func TestPingNowSuccessSavesStateAndFailureSetsRetry(t *testing.T) {
 		t.Fatalf("last_ping sau reload = %v, want %v", got, now)
 	}
 }
+
+func TestRunRefreshesServerUsageBeforeFirstPing(t *testing.T) {
+	store := NewStateStore(filepath.Join(t.TempDir(), "state.json"))
+	src := &fakeSource{reset: base.Add(-time.Hour)} // reset đã qua: đến hạn ngay
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	refreshesAtPing := -1
+	s := NewScheduler(store, func(context.Context) error { refreshesAtPing = src.refreshes; cancel(); return nil }, nil)
+	s.now = func() time.Time { return base }
+	s.SetResetSource(src)
+	s.Run(ctx)
+	if refreshesAtPing != 1 {
+		t.Errorf("refresh trước lần gửi đầu = %d, want 1", refreshesAtPing)
+	}
+}
