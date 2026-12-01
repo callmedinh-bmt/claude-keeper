@@ -47,6 +47,9 @@ func (a *trayApp) onReady() {
 	systray.SetIcon(iconData)
 	systray.SetTitle("claude-keeper")
 
+	openUIItem := systray.AddMenuItem("Mở bảng điều khiển", "Mở cửa sổ giao diện claude-keeper")
+	systray.AddSeparator()
+
 	a.fiveItem = systray.AddMenuItem("5h: --", "")
 	a.fiveItem.Disable()
 	a.weekItem = systray.AddMenuItem("Tuần: --", "")
@@ -101,6 +104,10 @@ func (a *trayApp) onReady() {
 				a.refresh()
 			case <-usageTicker.C:
 				go a.refreshServerUsage(ctx)
+			case <-openUIItem.ClickedCh:
+				if err := launchUIProcess(); err != nil {
+					log.Error("không mở được bảng điều khiển", "err", err)
+				}
 			case <-refreshUsageItem.ClickedCh:
 				// Gọi mạng tối đa 15 giây nên phải chạy riêng; UsageClient tự chặn bấm dồn (< 60 giây).
 				go a.refreshServerUsage(ctx)

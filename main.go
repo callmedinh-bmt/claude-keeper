@@ -17,7 +17,10 @@ import (
 // version được Makefile gán qua -ldflags "-X main.version=...".
 var version = "dev"
 
-const usageURL = "https://claude.ai/settings/usage"
+const (
+	usageURL      = "https://claude.ai/settings/usage"
+	trayMutexName = "Local\\claude-keeper-single-instance"
+)
 
 //go:embed icon.ico
 var iconData []byte
@@ -25,6 +28,7 @@ var iconData []byte
 func main() {
 	pingOnce := flag.Bool("ping", false, "gửi 1 tin rồi thoát (để test, không mở khay)")
 	showUsage := flag.Bool("usage", false, "in usage phiên hiện tại rồi thoát")
+	openUI := flag.Bool("ui", false, "mở cửa sổ giao diện gogpu/ui")
 	flag.Parse()
 
 	closer, err := initLogger()
@@ -50,11 +54,21 @@ func main() {
 	case *showUsage:
 		printUsage()
 		return
+	case *openUI:
+		usage, err := NewDefaultUsageClient(dir)
+		if err != nil {
+			log.Warn("tắt tính năng usage từ server", "err", err)
+		}
+		runUIApp(dir, store, usage)
+		return
 	}
 
 	// Chỉ cho 1 bản chạy, tránh 2 bản cùng gửi tin.
 	if !acquireSingleInstance() {
-		log.Warn("đã có bản khác đang chạy, thoát")
+		log.Info("đã có bản chạy nền, mở cửa sổ điều khiển")
+		if err := launchUIProcess(); err != nil {
+			log.Error("không mở được cửa sổ điều khiển", "err", err)
+		}
 		return
 	}
 	app := &trayApp{store: store}
@@ -67,12 +81,37 @@ func main() {
 
 // acquireSingleInstance dùng named mutex; mutex tự giải phóng khi process thoát.
 func acquireSingleInstance() bool {
-	name, err := windows.UTF16PtrFromString("Local\\claude-keeper-single-instance")
+	name, err := windows.UTF16PtrFromString(trayMutexName)
 	if err != nil {
 		return true
 	}
 	_, err = windows.CreateMutex(nil, false, name)
 	return err != windows.ERROR_ALREADY_EXISTS
+}
+
+// isTrayRunning kiểm tra bản chạy nền ở khay hệ thống có đang hoạt động không.
+func isTrayRunning() bool {
+	name, err := windows.UTF16PtrFromString(trayMutexName)
+	if err != nil {
+		return false
+	}
+	h, err := windows.OpenMutex(windows.SYNCHRONIZE, false, name)
+	if err != nil {
+		return false
+	}
+	_ = windows.CloseHandle(h)
+	return true
+}
+
+// launchUIProcess mở cửa sổ giao diện ở tiến trình riêng để tách vòng lặp sự kiện với khay hệ thống.
+func launchUIProcess() error {
+	exe, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("không lấy được đường dẫn file thực thi: %w", err)
+	}
+	cmd := exec.Command(exe, "-ui")
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
+	return cmd.Start()
 }
 
 func runPingOnce(store *StateStore) {

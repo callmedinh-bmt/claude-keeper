@@ -5,10 +5,11 @@ App Windows chạy ở khay hệ thống (system tray):
 1. Tự gửi 1 tin ngắn (`claude -p "hi" --model haiku`) ngay khi phiên 5 giờ của Claude hết, để phiên mới luôn được mở.
 2. Hiện usage (token) của phiên 5 giờ hiện tại, đọc từ `%USERPROFILE%\.claude\projects\**\*.jsonl`.
 3. Hiện % usage phiên 5h và tuần lấy từ server (xem mục dưới); icon khay đổi màu theo % phiên 5h: xanh < 50%, vàng 50–80%, đỏ > 80%.
+4. Cửa sổ bảng điều khiển `gogpu/ui` (hỗ trợ Dark / Light mode): mở từ mục "Mở bảng điều khiển" trên menu khay, chạy lại app khi đã có bản chạy nền, hoặc dùng cờ `-ui`. Đóng cửa sổ chỉ tắt giao diện, khay hệ thống vẫn chạy nền giữ phiên 5h.
 
 ## Cần cài
 
-- [Go](https://go.dev/dl/) bản mới nhất.
+- [Go](https://go.dev/dl/) bản mới nhất (build pure Go với `CGO_ENABLED=0`).
 - [Claude Code](https://docs.claude.com/en/docs/claude-code) đã đăng nhập bằng gói Pro/Max, lệnh `claude` nằm trong PATH.
 - GNU Make: `winget install GnuWin32.Make` hoặc `choco install make`.
 
@@ -17,16 +18,23 @@ App Windows chạy ở khay hệ thống (system tray):
 ```powershell
 make          # xem danh sách target
 make run      # chạy khi dev (log hiện ra console)
+make run-ui   # mở trực tiếp cửa sổ giao diện gogpu/ui (dev)
 make check    # fmt + vet + test
-make build    # bin\claude-keeper.exe (windowsgui, không có cửa sổ đen)
+make build    # bin\claude-keeper.exe (CGO_ENABLED=0, windowsgui, không có cửa sổ đen)
 make install  # build + copy vào %LOCALAPPDATA%\claude-keeper\
 make uninstall
 make clean
 ```
 
-Sau `make install`, chạy `%LOCALAPPDATA%\claude-keeper\claude-keeper.exe`, bấm chuột phải vào icon ở khay và tick "Tự chạy khi bật máy".
+Sau `make install`, app được cài tại `%LOCALAPPDATA%\claude-keeper\claude-keeper.exe`:
 
-Cờ dòng lệnh để test không cần khay: `claude-keeper.exe -ping` (gửi 1 tin), `claude-keeper.exe -usage` (in usage).
+1. **Khởi chạy nền (khay hệ thống):** chạy `%LOCALAPPDATA%\claude-keeper\claude-keeper.exe`, sau đó bấm chuột phải vào icon ở khay và tick **"Tự chạy khi bật máy"**.
+2. **Mở giao diện bảng điều khiển (UI `gogpu/ui`):** dùng 1 trong 3 cách sau:
+   - Bấm chuột phải vào icon ở khay hệ thống → chọn **"Mở bảng điều khiển"**.
+   - Chạy lại `%LOCALAPPDATA%\claude-keeper\claude-keeper.exe` lần thứ 2 khi bản nền đang chạy (tự mở hoặc đưa cửa sổ UI lên trước).
+   - Chạy trực tiếp `%LOCALAPPDATA%\claude-keeper\claude-keeper.exe -ui` (có thể tạo shortcut gắn cờ `-ui`).
+
+Cờ dòng lệnh khác: `claude-keeper.exe -ping` (gửi 1 tin rồi thoát), `claude-keeper.exe -usage` (in usage rồi thoát).
 
 ## % usage từ server
 

@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"io"
+	"log"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -36,6 +37,8 @@ func initLogger() (io.Closer, error) {
 	// File đứng trước: nếu stderr không hợp lệ thì dòng log vẫn đã vào file.
 	handler := slog.NewTextHandler(io.MultiWriter(f, os.Stderr), &slog.HandlerOptions{Level: slog.LevelInfo})
 	slog.SetDefault(slog.New(handler))
+	// Không cho log.Printf nội bộ của thư viện bên thứ ba (vd: gogpu/ui/desktop) đổ vào app.log.
+	log.SetOutput(io.Discard)
 	return f, nil
 }
 
