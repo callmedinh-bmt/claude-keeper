@@ -235,13 +235,26 @@ type uiWindow struct {
 
 	themeMu   sync.Mutex
 	themeMode ThemeMode
+
+	logMu      sync.Mutex
+	logStamp   logFileStamp
+	hasLogStat bool
 }
 
-// runUIApp khởi chạy cửa sổ desktop cho claude-keeper và chặn đến khi cửa sổ đóng.
-// configureAntialiasedRendering ưu tiên CPU AnalyticFiller (256-level AA) và vector text
-// thay vì GPU StencilRenderer / FilterModeNearest gây răng cưa cho viền 1px, cung tròn và chữ.
+type logFileStamp struct {
+	size    int64
+	modTime time.Time
+}
+
+// configureUIRuntime ưu tiên CPU AnalyticFiller (256-level AA) và vector text.
+// Mặc định DX12: đo thực tế ~118MB WS so với ~228MB khi tự chọn (Vulkan) hoặc ~151MB (GLES).
+// Không dùng software (present lỗi "wgpu: resource already released") và không siết GOGC
+// (không giảm RAM đo được, chỉ gây giật khi thao tác nút).
 // Giữ nguyên nếu người dùng đã chủ động đặt biến môi trường.
-func configureAntialiasedRendering() {
+func configureUIRuntime() {
+	if os.Getenv("GOGPU_GRAPHICS_API") == "" {
+		_ = os.Setenv("GOGPU_GRAPHICS_API", "dx12")
+	}
 	if os.Getenv("GOGPU_RENDER_MODE") == "" {
 		_ = os.Setenv("GOGPU_RENDER_MODE", "cpu")
 	}
@@ -250,9 +263,10 @@ func configureAntialiasedRendering() {
 	}
 }
 
+// runUIApp khởi chạy cửa sổ desktop cho claude-keeper và chặn đến khi cửa sổ đóng.
 func runUIApp(dir string, store *StateStore, usage *UsageClient) {
 	log := moduleLog("ui")
-	configureAntialiasedRendering()
+	configureUIRuntime()
 	mutexHandle, ok := acquireUIInstance()
 	if !ok {
 		log.Info("cửa sổ UI đã mở sẵn, đưa lên trước")
@@ -317,14 +331,41 @@ func (w *uiWindow) applySnapshot(snap UISnapshot) {
 	w.gogpuApp.RequestRedraw()
 }
 
-// refreshLogs đọc các dòng nhật ký gần nhất từ file log và cập nhật signal hiển thị.
+// logFileChanged kiểm tra file log có thay đổi so với lần đọc trước không (theo size và modTime).
+func logFileChanged(path string, prev logFileStamp, hasPrev bool) (next logFileStamp, changed bool, exists bool) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return logFileStamp{}, hasPrev, false
+	}
+	next = logFileStamp{size: info.Size(), modTime: info.ModTime()}
+	if hasPrev && next.size == prev.size && next.modTime.Equal(prev.modTime) {
+		return next, false, true
+	}
+	return next, true, true
+}
+
+// refreshLogs đọc các dòng nhật ký gần nhất từ file log và chỉ cập nhật/redraw khi file thay đổi.
 func (w *uiWindow) refreshLogs() {
 	path, err := logFilePath()
 	if err != nil {
 		moduleLog("ui").Warn("không xác định được đường dẫn log để hiển thị", "err", err)
 		return
 	}
-	entries := ReadRecentLogs(path, uiMaxLogEntries)
+
+	w.logMu.Lock()
+	next, changed, exists := logFileChanged(path, w.logStamp, w.hasLogStat)
+	if !changed {
+		w.logMu.Unlock()
+		return
+	}
+	w.logStamp = next
+	w.hasLogStat = exists
+	w.logMu.Unlock()
+
+	var entries []LogEntry
+	if exists {
+		entries = ReadRecentLogs(path, uiMaxLogEntries)
+	}
 	w.sigs.logs.Set(entries)
 	if w.gogpuApp != nil {
 		w.gogpuApp.RequestRedraw()
@@ -432,9 +473,12 @@ func (w *uiWindow) onOpenLog() {
 	}
 }
 
+// onToggleAutostart ghi registry ở goroutine nền để checkbox phản hồi ngay, không chặn UI thread.
 func (w *uiWindow) onToggleAutostart(checked bool) {
-	w.applySnapshot(w.ctrl.SetAutostart(checked))
-	w.refreshLogs()
+	go func() {
+		w.applySnapshot(w.ctrl.SetAutostart(checked))
+		w.refreshLogs()
+	}()
 }
 
 func (w *uiWindow) buildRoot(mode ThemeMode, m3 *material3.Theme) widget.Widget {

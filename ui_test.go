@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -858,6 +859,269 @@ func TestReadRecentLogs(t *testing.T) {
 		oldest := allTail[len(allTail)-1]
 		if oldest.Module != "bulk" || !strings.HasPrefix(oldest.Message, "entry-") {
 			t.Fatalf("dòng cũ nhất trong đuôi 32KB bị cắt dở: module=%q msg=%q raw=%q", oldest.Module, oldest.Message, oldest.Raw)
+		}
+	})
+}
+
+func TestConfigureUIRuntime(t *testing.T) {
+	restoreEnv := func(t *testing.T, key string) {
+		t.Helper()
+		orig, ok := os.LookupEnv(key)
+		t.Cleanup(func() {
+			if ok {
+				_ = os.Setenv(key, orig)
+			} else {
+				_ = os.Unsetenv(key)
+			}
+		})
+	}
+
+	t.Run("defaults_when_env_empty", func(t *testing.T) {
+		t.Setenv("GOGPU_GRAPHICS_API", "")
+		t.Setenv("GOGPU_RENDER_MODE", "")
+		t.Setenv("GOGPU_TEXT_MODE", "")
+		t.Setenv("GOGC", "")
+
+		origGC := debug.SetGCPercent(100)
+		t.Cleanup(func() { debug.SetGCPercent(origGC) })
+
+		configureUIRuntime()
+
+		if got := os.Getenv("GOGPU_GRAPHICS_API"); got != "dx12" {
+			t.Errorf("GOGPU_GRAPHICS_API = %q, muốn %q", got, "dx12")
+		}
+		if got := os.Getenv("GOGPU_RENDER_MODE"); got != "cpu" {
+			t.Errorf("GOGPU_RENDER_MODE = %q, muốn %q", got, "cpu")
+		}
+		if got := os.Getenv("GOGPU_TEXT_MODE"); got != "vector" {
+			t.Errorf("GOGPU_TEXT_MODE = %q, muốn %q", got, "vector")
+		}
+		if gotGC := debug.SetGCPercent(origGC); gotGC != 100 {
+			t.Errorf("GC percent = %d, muốn 100 (không được siết GOGC)", gotGC)
+		}
+	})
+
+	t.Run("preserves_existing_env", func(t *testing.T) {
+		t.Setenv("GOGPU_GRAPHICS_API", "vulkan")
+		t.Setenv("GOGPU_RENDER_MODE", "gpu")
+		t.Setenv("GOGPU_TEXT_MODE", "bitmap")
+		t.Setenv("GOGC", "80")
+
+		origGC := debug.SetGCPercent(80)
+		t.Cleanup(func() { debug.SetGCPercent(origGC) })
+
+		configureUIRuntime()
+
+		if got := os.Getenv("GOGPU_GRAPHICS_API"); got != "vulkan" {
+			t.Errorf("GOGPU_GRAPHICS_API = %q, muốn %q", got, "vulkan")
+		}
+		if got := os.Getenv("GOGPU_RENDER_MODE"); got != "gpu" {
+			t.Errorf("GOGPU_RENDER_MODE = %q, muốn %q", got, "gpu")
+		}
+		if got := os.Getenv("GOGPU_TEXT_MODE"); got != "bitmap" {
+			t.Errorf("GOGPU_TEXT_MODE = %q, muốn %q", got, "bitmap")
+		}
+		if got := os.Getenv("GOGC"); got != "80" {
+			t.Errorf("GOGC = %q, muốn %q", got, "80")
+		}
+		if gotGC := debug.SetGCPercent(origGC); gotGC != 80 {
+			t.Errorf("GC percent = %d, muốn 80 (không được ghi đè khi GOGC đã đặt)", gotGC)
+		}
+	})
+
+	t.Run("property_partial_env_overrides", func(t *testing.T) {
+		for _, k := range []string{"GOGPU_GRAPHICS_API", "GOGPU_RENDER_MODE", "GOGPU_TEXT_MODE", "GOGC"} {
+			restoreEnv(t, k)
+		}
+		origGC := debug.SetGCPercent(100)
+		t.Cleanup(func() { debug.SetGCPercent(origGC) })
+
+		cleanVal := func(s string, empty bool) string {
+			if empty {
+				return ""
+			}
+			s = strings.ReplaceAll(s, "\x00", "")
+			if s == "" {
+				return "custom"
+			}
+			return s
+		}
+
+		prop := func(e1, e2, e3, e4 bool, v1, v2, v3, v4 string) bool {
+			a1 := cleanVal(v1, e1)
+			a2 := cleanVal(v2, e2)
+			a3 := cleanVal(v3, e3)
+			a4 := cleanVal(v4, e4)
+
+			_ = os.Setenv("GOGPU_GRAPHICS_API", a1)
+			_ = os.Setenv("GOGPU_RENDER_MODE", a2)
+			_ = os.Setenv("GOGPU_TEXT_MODE", a3)
+			_ = os.Setenv("GOGC", a4)
+			debug.SetGCPercent(100)
+
+			configureUIRuntime()
+
+			want1 := a1
+			if want1 == "" {
+				want1 = "dx12"
+			}
+			want2 := a2
+			if want2 == "" {
+				want2 = "cpu"
+			}
+			want3 := a3
+			if want3 == "" {
+				want3 = "vector"
+			}
+			wantGC := 100
+			gotGC := debug.SetGCPercent(origGC)
+
+			return os.Getenv("GOGPU_GRAPHICS_API") == want1 &&
+				os.Getenv("GOGPU_RENDER_MODE") == want2 &&
+				os.Getenv("GOGPU_TEXT_MODE") == want3 &&
+				os.Getenv("GOGC") == a4 &&
+				gotGC == wantGC
+		}
+		if err := quick.Check(prop, &quick.Config{MaxCount: 100}); err != nil {
+			t.Fatalf("configureUIRuntime vi phạm invariant: %v", err)
+		}
+	})
+}
+
+func TestLogFileChanged(t *testing.T) {
+	t.Run("empty_path", func(t *testing.T) {
+		for _, hasPrev := range []bool{false, true} {
+			next, changed, exists := logFileChanged("", logFileStamp{size: 10, modTime: time.Now()}, hasPrev)
+			if exists {
+				t.Fatalf("path rỗng (hasPrev=%v): exists = true, muốn false", hasPrev)
+			}
+			if changed != hasPrev {
+				t.Fatalf("path rỗng (hasPrev=%v): changed = %v, muốn %v", hasPrev, changed, hasPrev)
+			}
+			if next != (logFileStamp{}) {
+				t.Fatalf("path rỗng (hasPrev=%v): next = %+v, muốn zero", hasPrev, next)
+			}
+		}
+	})
+
+	t.Run("missing_file_hasPrev_false_and_true", func(t *testing.T) {
+		missing := filepath.Join(t.TempDir(), "missing.log")
+
+		next, changed, exists := logFileChanged(missing, logFileStamp{}, false)
+		if exists || changed || next != (logFileStamp{}) {
+			t.Fatalf("missing với hasPrev=false: got (%+v, %v, %v), muốn (zero, false, false)", next, changed, exists)
+		}
+
+		prev := logFileStamp{size: 42, modTime: time.Now()}
+		next, changed, exists = logFileChanged(missing, prev, true)
+		if exists || !changed || next != (logFileStamp{}) {
+			t.Fatalf("missing với hasPrev=true: got (%+v, %v, %v), muốn (zero, true, false)", next, changed, exists)
+		}
+	})
+
+	t.Run("lifecycle_create_unchanged_size_modtime_delete", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "app.log")
+		if err := os.WriteFile(path, []byte("hello"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		baseTime := time.Date(2026, 6, 15, 10, 0, 0, 0, time.UTC)
+		if err := os.Chtimes(path, baseTime, baseTime); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. File mới tạo (hasPrev=false).
+		s1, changed, exists := logFileChanged(path, logFileStamp{}, false)
+		if !exists || !changed || s1.size != 5 || !s1.modTime.Equal(baseTime) {
+			t.Fatalf("file mới tạo: got (%+v, %v, %v)", s1, changed, exists)
+		}
+
+		// 2. File không đổi size và modTime.
+		s2, changed, exists := logFileChanged(path, s1, true)
+		if !exists || changed || s2.size != s1.size || !s2.modTime.Equal(s1.modTime) {
+			t.Fatalf("file không đổi: got (%+v, %v, %v), muốn changed=false, exists=true", s2, changed, exists)
+		}
+
+		// 3. File đổi size (giữ nguyên modTime bằng Chtimes để cô lập kiểm tra size).
+		if err := os.WriteFile(path, []byte("hello world"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, baseTime, baseTime); err != nil {
+			t.Fatal(err)
+		}
+		s3, changed, exists := logFileChanged(path, s2, true)
+		if !exists || !changed || s3.size != 11 {
+			t.Fatalf("file đổi size: got (%+v, %v, %v), muốn size=11, changed=true, exists=true", s3, changed, exists)
+		}
+
+		// 4. File đổi modTime nhưng giữ nguyên size.
+		if err := os.WriteFile(path, []byte("WORLD hello"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		laterTime := baseTime.Add(2 * time.Second)
+		if err := os.Chtimes(path, laterTime, laterTime); err != nil {
+			t.Fatal(err)
+		}
+		s4, changed, exists := logFileChanged(path, s3, true)
+		if !exists || !changed || s4.size != s3.size || !s4.modTime.Equal(laterTime) {
+			t.Fatalf("file đổi modTime cùng size: got (%+v, %v, %v), muốn changed=true, exists=true", s4, changed, exists)
+		}
+
+		// 5. File bị xóa sau khi đã đọc.
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		s5, changed, exists := logFileChanged(path, s4, true)
+		if exists || !changed || s5 != (logFileStamp{}) {
+			t.Fatalf("file bị xóa: got (%+v, %v, %v), muốn (zero, true, false)", s5, changed, exists)
+		}
+
+		// Lần kiểm tra tiếp theo sau khi đã ghi nhận file mất: không báo changed nữa.
+		s6, changed, exists := logFileChanged(path, s5, exists)
+		if exists || changed || s6 != (logFileStamp{}) {
+			t.Fatalf("sau khi đã xóa: got (%+v, %v, %v), muốn (zero, false, false)", s6, changed, exists)
+		}
+	})
+
+	t.Run("property_stamp_comparison_and_idempotence", func(t *testing.T) {
+		dir := t.TempDir()
+		existing := filepath.Join(dir, "prop.log")
+		if err := os.WriteFile(existing, []byte("sample-log-entry"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(existing)
+		if err != nil {
+			t.Fatal(err)
+		}
+		missing := filepath.Join(dir, "absent.log")
+
+		propExisting := func(prevSize int64, deltaNs int64, hasPrev bool) bool {
+			prev := logFileStamp{
+				size:    prevSize,
+				modTime: info.ModTime().Add(time.Duration(deltaNs)),
+			}
+			next, changed, exists := logFileChanged(existing, prev, hasPrev)
+			if !exists || next.size != info.Size() || !next.modTime.Equal(info.ModTime()) {
+				return false
+			}
+			wantChanged := !(hasPrev && prevSize == info.Size() && next.modTime.Equal(prev.modTime))
+			if changed != wantChanged {
+				return false
+			}
+			// Trạng thái ổn định: gọi lại ngay với (next, exists) phải cho changed == false.
+			next2, changed2, exists2 := logFileChanged(existing, next, exists)
+			return exists2 && !changed2 && next2.size == next.size && next2.modTime.Equal(next.modTime)
+		}
+		if err := quick.Check(propExisting, &quick.Config{MaxCount: 300}); err != nil {
+			t.Fatalf("logFileChanged (file tồn tại) vi phạm invariant: %v", err)
+		}
+
+		propMissing := func(prevSize int64, unixSec int64, hasPrev bool) bool {
+			prev := logFileStamp{size: prevSize, modTime: time.Unix(unixSec, 0)}
+			next, changed, exists := logFileChanged(missing, prev, hasPrev)
+			return !exists && changed == hasPrev && next == (logFileStamp{})
+		}
+		if err := quick.Check(propMissing, &quick.Config{MaxCount: 300}); err != nil {
+			t.Fatalf("logFileChanged (file không tồn tại) vi phạm invariant: %v", err)
 		}
 	})
 }
