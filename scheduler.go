@@ -181,7 +181,7 @@ func (s *Scheduler) verifyStep(ctx context.Context) {
 	switch {
 	case fresh && reset.After(since):
 		action = confirmed
-	case snap.Note == noteTokenExpired || snap.Note == noteNeedLogin:
+	case snap.Note == noteTokenExpired || snap.Note == noteNeedLogin || snap.Note == noteAgyNotFound:
 		action = unverifiable
 	case elapsed >= verifyTimeout || (fresh && elapsed >= verifyGrace && s.rePings >= maxRePings):
 		action = giveUp

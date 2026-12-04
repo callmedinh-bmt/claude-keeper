@@ -30,8 +30,8 @@ const (
 	uiWindowTitle       = "Claude Keeper"
 	uiInstanceMutexName = "Local\\claude-keeper-ui-instance"
 	uiSettingsFileName  = "ui_settings.json"
-	uiWindowWidth       = 520
-	uiWindowHeight      = 780
+	uiWindowWidth       = 540
+	uiWindowHeight      = 820
 	uiLocalSyncInterval = 15 * time.Second
 	uiLogSyncInterval   = 5 * time.Second
 	uiMaxLogEntries     = 40
@@ -124,6 +124,62 @@ func (p thresholdPiePainter) PaintProgress(canvas widget.Canvas, ps progress.Pai
 	canvas.DrawText(label, box, 18, labelColor, true, widget.TextAlignCenter)
 }
 
+type agyGroupSignals struct {
+	fiveVal      state.Signal[string]
+	fivePct      state.Signal[float64]
+	fiveOK       state.Signal[bool]
+	fiveMeta     state.Signal[string]
+	weekVal      state.Signal[string]
+	weekPct      state.Signal[float64]
+	weekOK       state.Signal[bool]
+	weekMeta     state.Signal[string]
+	nextPing     state.Signal[string]
+	lastPing     state.Signal[string]
+	pingLabel    state.Signal[string]
+	pingDisabled state.Signal[bool]
+	defaultLabel string
+}
+
+func newAgyGroupSignals(defaultLabel string) agyGroupSignals {
+	return agyGroupSignals{
+		fiveVal:      state.NewSignal("--"),
+		fivePct:      state.NewSignal(0.0),
+		fiveOK:       state.NewSignal(false),
+		fiveMeta:     state.NewSignal(""),
+		weekVal:      state.NewSignal("--"),
+		weekPct:      state.NewSignal(0.0),
+		weekOK:       state.NewSignal(false),
+		weekMeta:     state.NewSignal(""),
+		nextPing:     state.NewSignal("--:--"),
+		lastPing:     state.NewSignal("--"),
+		pingLabel:    state.NewSignal(defaultLabel),
+		pingDisabled: state.NewSignal(false),
+		defaultLabel: defaultLabel,
+	}
+}
+
+func (g *agyGroupSignals) apply(snap AgyGroupUISnapshot, available bool) {
+	g.fiveVal.Set(snap.FiveHourValue)
+	g.fivePct.Set(ClampProgress(snap.FiveHourPercent, snap.FiveHourOK))
+	g.fiveOK.Set(snap.FiveHourOK)
+	g.fiveMeta.Set(snap.FiveHourMeta)
+
+	g.weekVal.Set(snap.WeekValue)
+	g.weekPct.Set(ClampProgress(snap.WeekPercent, snap.WeekOK))
+	g.weekOK.Set(snap.WeekOK)
+	g.weekMeta.Set(snap.WeekMeta)
+
+	g.nextPing.Set(snap.NextPingText)
+	g.lastPing.Set(snap.LastPingText)
+
+	if snap.Pinging {
+		g.pingLabel.Set("Đang mở phiên...")
+	} else {
+		g.pingLabel.Set(g.defaultLabel)
+	}
+	g.pingDisabled.Set(snap.Pinging || !available)
+}
+
 // uiSignals gom toàn bộ reactive signal của cửa sổ để cập nhật an toàn từ goroutine nền.
 type uiSignals struct {
 	trayStatus      state.Signal[string]
@@ -146,6 +202,9 @@ type uiSignals struct {
 	autostart       state.Signal[bool]
 	updatedAt       state.Signal[string]
 	logs            state.Signal[[]LogEntry]
+	agyNotice       state.Signal[string]
+	agyGemini       agyGroupSignals
+	agyThirdParty   agyGroupSignals
 }
 
 func newUISignals(snap UISnapshot) *uiSignals {
@@ -170,6 +229,9 @@ func newUISignals(snap UISnapshot) *uiSignals {
 		autostart:       state.NewSignal(false),
 		updatedAt:       state.NewSignal(""),
 		logs:            state.NewSignal([]LogEntry(nil)),
+		agyNotice:       state.NewSignal(""),
+		agyGemini:       newAgyGroupSignals("Mở phiên Gemini"),
+		agyThirdParty:   newAgyGroupSignals("Mở phiên Claude/GPT"),
 	}
 	s.apply(snap)
 	return s
@@ -222,6 +284,16 @@ func (s *uiSignals) apply(snap UISnapshot) {
 	} else {
 		s.updatedAt.Set("Chưa cập nhật")
 	}
+
+	if snap.AgyNoticeText != "" {
+		s.agyNotice.Set(snap.AgyNoticeText)
+	} else if snap.AgyAvailable {
+		s.agyNotice.Set("Sẵn sàng · Tự động theo dõi Gemini & Claude/GPT")
+	} else {
+		s.agyNotice.Set(noteAgyNotFound)
+	}
+	s.agyGemini.apply(snap.AgyGemini, snap.AgyAvailable)
+	s.agyThirdParty.apply(snap.AgyThirdParty, snap.AgyAvailable)
 }
 
 // uiWindow giữ trạng thái runtime của cửa sổ desktop gogpu/ui.
@@ -264,7 +336,7 @@ func configureUIRuntime() {
 }
 
 // runUIApp khởi chạy cửa sổ desktop cho claude-keeper và chặn đến khi cửa sổ đóng.
-func runUIApp(dir string, store *StateStore, usage *UsageClient) {
+func runUIApp(dir string, store *StateStore, usage *UsageClient, agyGeminiStore, agy3PStore *StateStore, agyUsage *AgyUsageClient) {
 	log := moduleLog("ui")
 	configureUIRuntime()
 	mutexHandle, ok := acquireUIInstance()
@@ -284,13 +356,35 @@ func runUIApp(dir string, store *StateStore, usage *UsageClient) {
 	if usage != nil {
 		sched.SetResetSource(usage)
 	}
+	var agyGeminiSched, agy3PSched *Scheduler
+	if agyGeminiStore != nil {
+		agyGeminiSched = NewScheduler(agyGeminiStore, PingAgyGemini, nil)
+		if agyUsage != nil {
+			agyGeminiSched.SetResetSource(agyUsage.ResetSource(AgyGroupGemini))
+		}
+	}
+	if agy3PStore != nil {
+		agy3PSched = NewScheduler(agy3PStore, PingAgyThirdParty, nil)
+		if agyUsage != nil {
+			agy3PSched.SetResetSource(agyUsage.ResetSource(AgyGroupThirdParty))
+		}
+	}
 	// Tránh chạy trùng auto-ping khi tiến trình khay hệ thống đang hoạt động.
 	if !isTrayRunning() {
 		log.Info("không phát hiện khay hệ thống, chạy scheduler độc lập trong UI")
 		go sched.Run(ctx)
+		if AgyAvailable() {
+			if agyGeminiSched != nil {
+				go agyGeminiSched.Run(ctx)
+			}
+			if agy3PSched != nil {
+				go agy3PSched.Run(ctx)
+			}
+		}
 	}
 
 	ctrl := NewUIController(dir, store, usage, sched, isTrayRunning)
+	ctrl.AttachAntigravity(agyGeminiStore, agy3PStore, agyUsage, agyGeminiSched, agy3PSched)
 	settingsPath := filepath.Join(dir, uiSettingsFileName)
 	mode := NormalizeThemeMode(LoadUISettings(settingsPath).Theme)
 	m3, uiTheme := buildMaterialTheme(mode)
@@ -439,6 +533,24 @@ func (w *uiWindow) onPingClick() {
 	}()
 }
 
+func (w *uiWindow) onAgyPingClick(group AgyGroup) {
+	sigs := &w.sigs.agyGemini
+	if group == AgyGroupThirdParty {
+		sigs = &w.sigs.agyThirdParty
+	}
+	if sigs.pingDisabled.Get() {
+		return
+	}
+	sigs.pingDisabled.Set(true)
+	sigs.pingLabel.Set("Đang mở phiên...")
+	w.gogpuApp.RequestRedraw()
+
+	go func() {
+		w.applySnapshot(w.ctrl.PingAgyNow(w.ctx, group))
+		w.refreshLogs()
+	}()
+}
+
 func (w *uiWindow) onRefreshClick() {
 	if w.sigs.refreshDisabled.Get() {
 		return
@@ -488,6 +600,7 @@ func (w *uiWindow) buildRoot(mode ThemeMode, m3 *material3.Theme) widget.Widget 
 		w.buildNoticeBar(p),
 		w.buildUsagePanel(p),
 		w.buildSessionPanel(p),
+		w.buildAntigravityPanel(p, m3),
 		w.buildActionsPanel(p, m3),
 		w.buildLogsPanel(p, m3),
 		w.buildFooter(p),
@@ -553,7 +666,7 @@ func (w *uiWindow) buildNoticeBar(p uiPalette) widget.Widget {
 }
 
 func (w *uiWindow) buildUsagePanel(p uiPalette) widget.Widget {
-	title := primitives.Text("Giới hạn sử dụng").FontSize(13).Bold().Color(p.TextSecondary)
+	title := primitives.Text("Claude Code · Giới hạn sử dụng").FontSize(13).Bold().Color(p.TextSecondary)
 	divider := primitives.Box().Width(1).Height(138).Background(p.Divider)
 
 	charts := primitives.HBox(
@@ -609,6 +722,63 @@ func (w *uiWindow) buildSessionPanel(p uiPalette) widget.Widget {
 		buildKVRow("Tự mở phiên tiếp lúc", w.sigs.nextPing, p),
 		buildKVRow("Lần mở phiên gần nhất", w.sigs.lastPing, p),
 	).Padding(16).Gap(10).Background(p.Surface).Rounded(12).BorderStyle(1, p.Border).CrossAlign(primitives.CrossAxisStretch)
+}
+
+func (w *uiWindow) buildAntigravityPanel(p uiPalette, m3 *material3.Theme) widget.Widget {
+	header := primitives.VBox(
+		primitives.Text("Antigravity CLI").FontSize(13).Bold().Color(p.TextSecondary),
+		primitives.Text("").
+			ContentSignal(w.sigs.agyNotice).
+			FontSize(12).
+			Color(p.TextSecondary).
+			MaxLines(2).
+			Ellipsis(),
+	).Gap(4).CrossAlign(primitives.CrossAxisStart)
+
+	divider := primitives.Box().Height(1).Background(p.Divider)
+
+	return primitives.VBox(
+		header,
+		w.buildAgyGroupSection("Gemini Models", w.sigs.agyGemini, func() { w.onAgyPingClick(AgyGroupGemini) }, p, m3),
+		divider,
+		w.buildAgyGroupSection("Claude & GPT", w.sigs.agyThirdParty, func() { w.onAgyPingClick(AgyGroupThirdParty) }, p, m3),
+	).Padding(16).Gap(14).Background(p.Surface).Rounded(12).BorderStyle(1, p.Border).CrossAlign(primitives.CrossAxisStretch)
+}
+
+func (w *uiWindow) buildAgyGroupSection(
+	title string,
+	sigs agyGroupSignals,
+	onPing func(),
+	p uiPalette,
+	m3 *material3.Theme,
+) widget.Widget {
+	topRow := primitives.HBox(
+		primitives.Expanded(
+			primitives.Text(title).FontSize(13).Bold().Color(p.TextPrimary),
+		),
+		button.New(
+			button.TextSignal(sigs.pingLabel),
+			button.DisabledSignal(sigs.pingDisabled),
+			button.OnClick(onPing),
+			button.VariantOpt(button.Outlined),
+			button.SizeOpt(button.Small),
+			button.PainterOpt(material3.ButtonPainter{Theme: m3}),
+		),
+	).Gap(10).CrossAlign(primitives.CrossAxisCenter)
+
+	pieDivider := primitives.Box().Width(1).Height(138).Background(p.Divider)
+	charts := primitives.HBox(
+		primitives.Expanded(w.buildQuotaPie("Phiên 5 giờ", sigs.fiveVal, sigs.fivePct, sigs.fiveOK, sigs.fiveMeta, p)),
+		pieDivider,
+		primitives.Expanded(w.buildQuotaPie("Hạn mức tuần", sigs.weekVal, sigs.weekPct, sigs.weekOK, sigs.weekMeta, p)),
+	).Gap(12).CrossAlign(primitives.CrossAxisCenter)
+
+	return primitives.VBox(
+		topRow,
+		charts,
+		buildKVRow("Tự mở phiên tiếp", sigs.nextPing, p),
+		buildKVRow("Lần mở gần nhất", sigs.lastPing, p),
+	).Gap(10).CrossAlign(primitives.CrossAxisStretch)
 }
 
 func buildKVRow(label string, valSig state.Signal[string], p uiPalette) widget.Widget {

@@ -12,6 +12,21 @@ import (
 	"time"
 )
 
+// AgyGroupUISnapshot chứa dữ liệu đã định dạng cho 1 nhóm quota của Antigravity CLI.
+type AgyGroupUISnapshot struct {
+	FiveHourOK      bool
+	FiveHourPercent float64
+	FiveHourValue   string
+	FiveHourMeta    string
+	WeekOK          bool
+	WeekPercent     float64
+	WeekValue       string
+	WeekMeta        string
+	NextPingText    string
+	LastPingText    string
+	Pinging         bool
+}
+
 // UISnapshot chứa toàn bộ dữ liệu đã định dạng sẵn để lớp giao diện vẽ trực tiếp.
 type UISnapshot struct {
 	TrayRunning     bool
@@ -32,6 +47,10 @@ type UISnapshot struct {
 	Pinging         bool
 	Refreshing      bool
 	UpdatedAt       string
+	AgyAvailable    bool
+	AgyNoticeText   string
+	AgyGemini       AgyGroupUISnapshot
+	AgyThirdParty   AgyGroupUISnapshot
 }
 
 // ClampProgress chuẩn hoá phần trăm sử dụng về khoảng [0, 1] cho thanh tiến độ.
@@ -83,6 +102,25 @@ func BuildUISnapshot(
 		snap.NoticeIsError = false
 	}
 	return snap
+}
+
+// BuildAgyGroupUISnapshot chuyển đổi dữ liệu thô của 1 nhóm Antigravity thành AgyGroupUISnapshot thuần.
+func BuildAgyGroupUISnapshot(server UsageSnapshot, lastPing, nextPing, now time.Time, pinging bool) AgyGroupUISnapshot {
+	fiveOK, fivePct, fiveVal, fiveMeta := formatUsageWindow(server.Usage.FiveHour, false, server.Stale, server.Usage.FetchedAt)
+	weekOK, weekPct, weekVal, weekMeta := formatUsageWindow(server.Usage.SevenDay, true, server.Stale, server.Usage.FetchedAt)
+	return AgyGroupUISnapshot{
+		FiveHourOK:      fiveOK,
+		FiveHourPercent: fivePct,
+		FiveHourValue:   fiveVal,
+		FiveHourMeta:    fiveMeta,
+		WeekOK:          weekOK,
+		WeekPercent:     weekPct,
+		WeekValue:       weekVal,
+		WeekMeta:        weekMeta,
+		NextPingText:    formatNextPing(nextPing, now),
+		LastPingText:    formatLastPing(lastPing),
+		Pinging:         pinging,
+	}
 }
 
 // RemainingPercent tính % còn lại từ % đã sử dụng, luôn kẹp trong [0, 100].
@@ -151,25 +189,38 @@ func formatLastPing(lastPing time.Time) string {
 // UIController điều phối dữ liệu và hành động giữa giao diện và các dịch vụ nền.
 // Toàn bộ trạng thái thay đổi được bảo vệ bằng mu; tuyệt đối không giữ mu khi gọi mạng hay I/O nặng.
 type UIController struct {
-	appDir        string
-	store         *StateStore
-	usage         *UsageClient
-	sched         *Scheduler
-	trayRunningFn func() bool
-	now           func() time.Time
-	readLocalFn   func(now time.Time) (SessionUsage, error)
-	autostartGet  func() bool
-	autostartSet  func(bool) error
+	appDir         string
+	store          *StateStore
+	usage          *UsageClient
+	sched          *Scheduler
+	trayRunningFn  func() bool
+	agyAvailableFn func() bool
+	now            func() time.Time
+	readLocalFn    func(now time.Time) (SessionUsage, error)
+	autostartGet   func() bool
+	autostartSet   func(bool) error
 
-	mu         sync.Mutex
-	server     UsageSnapshot
-	local      SessionUsage
-	localErr   error
-	lastPing   time.Time
-	autostart  bool
-	pinging    bool
-	refreshing bool
-	actionErr  string
+	agyGeminiStore *StateStore
+	agy3PStore     *StateStore
+	agyUsage       *AgyUsageClient
+	agyGeminiSched *Scheduler
+	agy3PSched     *Scheduler
+
+	mu            sync.Mutex
+	server        UsageSnapshot
+	local         SessionUsage
+	localErr      error
+	lastPing      time.Time
+	autostart     bool
+	pinging       bool
+	refreshing    bool
+	actionErr     string
+	agyServer     AgyUsageSnapshot
+	agyGeminiLast time.Time
+	agy3PLast     time.Time
+	agyGeminiPing bool
+	agy3PPing     bool
+	agyActionErr  string
 }
 
 // NewUIController khởi tạo controller gắn với store, usage client và scheduler hiện có.
@@ -181,15 +232,16 @@ func NewUIController(
 	trayRunningFn func() bool,
 ) *UIController {
 	c := &UIController{
-		appDir:        appDir,
-		store:         store,
-		usage:         usage,
-		sched:         sched,
-		trayRunningFn: trayRunningFn,
-		now:           nowFunc,
-		readLocalFn:   readLocalSessionUsage,
-		autostartGet:  AutostartEnabled,
-		autostartSet:  SetAutostart,
+		appDir:         appDir,
+		store:          store,
+		usage:          usage,
+		sched:          sched,
+		trayRunningFn:  trayRunningFn,
+		agyAvailableFn: AgyAvailable,
+		now:            nowFunc,
+		readLocalFn:    readLocalSessionUsage,
+		autostartGet:   AutostartEnabled,
+		autostartSet:   SetAutostart,
 	}
 	if store != nil {
 		c.lastPing = store.LastPing()
@@ -198,6 +250,30 @@ func NewUIController(
 		c.server = usage.Snapshot()
 	}
 	return c
+}
+
+// AttachAntigravity gắn state store, usage client và scheduler của Antigravity CLI vào controller.
+func (c *UIController) AttachAntigravity(
+	geminiStore, thirdPartyStore *StateStore,
+	agyUsage *AgyUsageClient,
+	geminiSched, thirdPartySched *Scheduler,
+) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.agyGeminiStore = geminiStore
+	c.agy3PStore = thirdPartyStore
+	c.agyUsage = agyUsage
+	c.agyGeminiSched = geminiSched
+	c.agy3PSched = thirdPartySched
+	if geminiStore != nil {
+		c.agyGeminiLast = geminiStore.LastPing()
+	}
+	if thirdPartyStore != nil {
+		c.agy3PLast = thirdPartyStore.LastPing()
+	}
+	if agyUsage != nil {
+		c.agyServer = agyUsage.Snapshot()
+	}
 }
 
 func readLocalSessionUsage(now time.Time) (SessionUsage, error) {
@@ -219,6 +295,15 @@ func (c *UIController) Snapshot() UISnapshot {
 	pinging := c.pinging
 	refreshing := c.refreshing
 	actionErr := c.actionErr
+	agyServer := c.agyServer
+	agyGeminiLast := c.agyGeminiLast
+	agy3PLast := c.agy3PLast
+	agyGeminiPing := c.agyGeminiPing
+	agy3PPing := c.agy3PPing
+	agyActionErr := c.agyActionErr
+	agyGeminiSched := c.agyGeminiSched
+	agy3PSched := c.agy3PSched
+	hasAgyClient := c.agyUsage != nil
 	c.mu.Unlock()
 
 	now := c.now()
@@ -226,23 +311,55 @@ func (c *UIController) Snapshot() UISnapshot {
 	if c.trayRunningFn != nil {
 		trayRunning = c.trayRunningFn()
 	}
-	nextPing := c.computeNextPing(lastPing, server)
-	return BuildUISnapshot(
+	nextPing := computeGroupNextPing(lastPing, server, c.sched)
+	snap := BuildUISnapshot(
 		server, local, localErr, lastPing, nextPing, now,
 		trayRunning, autostart, pinging, refreshing, actionErr,
 	)
+
+	agyAvail := agyServer.Available
+	if !agyAvail && c.agyAvailableFn != nil && hasAgyClient {
+		agyAvail = c.agyAvailableFn()
+	}
+	gemSnap := agyServer.GroupSnapshot(AgyGroupGemini)
+	tpSnap := agyServer.GroupSnapshot(AgyGroupThirdParty)
+	gemNext := computeGroupNextPing(agyGeminiLast, gemSnap, agyGeminiSched)
+	tpNext := computeGroupNextPing(agy3PLast, tpSnap, agy3PSched)
+
+	snap.AgyAvailable = agyAvail
+	snap.AgyGemini = BuildAgyGroupUISnapshot(gemSnap, agyGeminiLast, gemNext, now, agyGeminiPing)
+	snap.AgyThirdParty = BuildAgyGroupUISnapshot(tpSnap, agy3PLast, tpNext, now, agy3PPing)
+	if !agyAvail {
+		snap.AgyGemini.NextPingText = "Chưa khả dụng"
+		snap.AgyThirdParty.NextPingText = "Chưa khả dụng"
+	}
+	snap.AgyNoticeText = formatAgyNotice(agyActionErr, agyServer.Note, agyAvail, hasAgyClient)
+	return snap
 }
 
-func (c *UIController) computeNextPing(lastPing time.Time, server UsageSnapshot) time.Time {
+func formatAgyNotice(actionErr, serverNote string, available, hasClient bool) string {
+	if actionErr != "" {
+		return actionErr
+	}
+	if serverNote != "" {
+		return serverNote
+	}
+	if !available && hasClient {
+		return noteAgyNotFound
+	}
+	return ""
+}
+
+func computeGroupNextPing(lastPing time.Time, server UsageSnapshot, sched *Scheduler) time.Time {
 	var serverReset time.Time
 	if server.Usage.FiveHour != nil {
 		serverReset = server.Usage.FiveHour.ResetsAt
 	}
 	computed := nextPingFrom(lastPing, serverReset)
-	if c.sched == nil {
+	if sched == nil {
 		return computed
 	}
-	schedNext := c.sched.NextPing()
+	schedNext := sched.NextPing()
 	// Ưu tiên mốc mới hơn để vừa giữ retryAt của scheduler vừa phản ánh phiên mới do tiến trình tray nền ghi ra đĩa.
 	if computed.After(schedNext) {
 		return computed
@@ -259,7 +376,7 @@ func (c *UIController) ReloadLocal() UISnapshot {
 	if localErr != nil {
 		log.Warn("không đọc được usage local", "err", localErr)
 	}
-	lastPing := mergeLastPing(c.store, c.appDir)
+	lastPing := mergeLastPingFile(c.store, c.appDir, "state.json")
 	var memSnap UsageSnapshot
 	if c.usage != nil {
 		memSnap = c.usage.Snapshot()
@@ -268,11 +385,30 @@ func (c *UIController) ReloadLocal() UISnapshot {
 	autostart := c.autostartGet()
 
 	c.mu.Lock()
+	agyGeminiStore := c.agyGeminiStore
+	agy3PStore := c.agy3PStore
+	agyUsage := c.agyUsage
+	c.mu.Unlock()
+
+	agyGeminiLast := mergeLastPingFile(agyGeminiStore, c.appDir, "agy_gemini_state.json")
+	agy3PLast := mergeLastPingFile(agy3PStore, c.appDir, "agy_3p_state.json")
+	var memAgySnap AgyUsageSnapshot
+	if agyUsage != nil {
+		memAgySnap = agyUsage.Snapshot()
+	}
+	agySnap := mergeAgyServerSnapshot(memAgySnap, c.appDir)
+
+	c.mu.Lock()
 	c.local = local
 	c.localErr = localErr
 	c.lastPing = lastPing
 	if shouldReplaceServer(c.server, serverSnap) {
 		c.server = serverSnap
+	}
+	c.agyGeminiLast = agyGeminiLast
+	c.agy3PLast = agy3PLast
+	if shouldReplaceAgyServer(c.agyServer, agySnap) {
+		c.agyServer = agySnap
 	}
 	c.autostart = autostart
 	c.mu.Unlock()
@@ -289,6 +425,9 @@ func (c *UIController) RefreshServer(ctx context.Context) UISnapshot {
 		return c.Snapshot()
 	}
 	c.refreshing = true
+	agyUsage := c.agyUsage
+	agyGeminiStore := c.agyGeminiStore
+	agy3PStore := c.agy3PStore
 	c.mu.Unlock()
 
 	log.Info("bắt đầu làm mới usage từ server")
@@ -298,16 +437,37 @@ func (c *UIController) RefreshServer(ctx context.Context) UISnapshot {
 		c.mu.Unlock()
 	}()
 
+	var wg sync.WaitGroup
 	var memSnap UsageSnapshot
 	if c.usage != nil {
-		memSnap = c.usage.Refresh(ctx)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			memSnap = c.usage.Refresh(ctx)
+		}()
 	}
+	var memAgySnap AgyUsageSnapshot
+	if agyUsage != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			memAgySnap = agyUsage.Refresh(ctx)
+		}()
+	}
+	wg.Wait()
+
 	serverSnap := mergeServerSnapshot(memSnap, c.appDir)
-	lastPing := mergeLastPing(c.store, c.appDir)
+	lastPing := mergeLastPingFile(c.store, c.appDir, "state.json")
+	agySnap := mergeAgyServerSnapshot(memAgySnap, c.appDir)
+	agyGeminiLast := mergeLastPingFile(agyGeminiStore, c.appDir, "agy_gemini_state.json")
+	agy3PLast := mergeLastPingFile(agy3PStore, c.appDir, "agy_3p_state.json")
 
 	c.mu.Lock()
 	c.server = serverSnap
 	c.lastPing = lastPing
+	c.agyServer = agySnap
+	c.agyGeminiLast = agyGeminiLast
+	c.agy3PLast = agy3PLast
 	c.refreshing = false
 	c.mu.Unlock()
 
@@ -353,6 +513,67 @@ func (c *UIController) PingNow(ctx context.Context) UISnapshot {
 	return c.ReloadLocal()
 }
 
+// PingAgyNow kích hoạt mở phiên ngay cho 1 nhóm Antigravity (Gemini hoặc Claude/GPT).
+func (c *UIController) PingAgyNow(ctx context.Context, group AgyGroup) UISnapshot {
+	log := moduleLog("ui")
+	c.mu.Lock()
+	sched, busy := c.agyGroupStateLocked(group)
+	if busy {
+		c.mu.Unlock()
+		return c.Snapshot()
+	}
+	c.setAgyGroupPingingLocked(group, true)
+	c.mu.Unlock()
+
+	log.Info("bắt đầu mở phiên Antigravity thủ công từ UI", "group", group)
+	if sched == nil {
+		c.mu.Lock()
+		c.setAgyGroupPingingLocked(group, false)
+		c.agyActionErr = fmt.Sprintf("Không khởi tạo được scheduler %s", agyGroupLabel(group))
+		c.mu.Unlock()
+		log.Error("không thể mở phiên Antigravity vì scheduler nil", "group", group)
+		return c.Snapshot()
+	}
+
+	err := sched.PingNow(ctx)
+
+	c.mu.Lock()
+	c.setAgyGroupPingingLocked(group, false)
+	if err != nil {
+		c.agyActionErr = fmt.Sprintf("Mở phiên %s thất bại: %v", agyGroupLabel(group), err)
+		c.mu.Unlock()
+		log.Error("mở phiên Antigravity thủ công thất bại", "group", group, "err", err)
+		return c.Snapshot()
+	}
+	c.agyActionErr = ""
+	c.mu.Unlock()
+
+	log.Info("mở phiên Antigravity thủ công thành công", "group", group)
+	return c.ReloadLocal()
+}
+
+func (c *UIController) agyGroupStateLocked(group AgyGroup) (*Scheduler, bool) {
+	if group == AgyGroupThirdParty {
+		return c.agy3PSched, c.agy3PPing
+	}
+	return c.agyGeminiSched, c.agyGeminiPing
+}
+
+func (c *UIController) setAgyGroupPingingLocked(group AgyGroup, pinging bool) {
+	if group == AgyGroupThirdParty {
+		c.agy3PPing = pinging
+		return
+	}
+	c.agyGeminiPing = pinging
+}
+
+func agyGroupLabel(group AgyGroup) string {
+	if group == AgyGroupThirdParty {
+		return "AGY Claude/GPT"
+	}
+	return "AGY Gemini"
+}
+
 // SetAutostart bật hoặc tắt tự khởi động cùng Windows và cập nhật lỗi thao tác nếu có.
 func (c *UIController) SetAutostart(enable bool) UISnapshot {
 	log := moduleLog("ui")
@@ -383,13 +604,13 @@ func (c *UIController) ClearActionError() UISnapshot {
 	return c.Snapshot()
 }
 
-func mergeLastPing(store *StateStore, appDir string) time.Time {
+func mergeLastPingFile(store *StateStore, appDir, filename string) time.Time {
 	var latest time.Time
 	if store != nil {
 		latest = store.LastPing()
 	}
 	if appDir != "" {
-		diskLast := NewStateStore(filepath.Join(appDir, "state.json")).LastPing()
+		diskLast := NewStateStore(filepath.Join(appDir, filename)).LastPing()
 		if diskLast.After(latest) {
 			latest = diskLast
 		}
@@ -405,6 +626,17 @@ func mergeServerSnapshot(mem UsageSnapshot, appDir string) UsageSnapshot {
 	return mem
 }
 
+func mergeAgyServerSnapshot(mem AgyUsageSnapshot, appDir string) AgyUsageSnapshot {
+	diskUsage, ok := readDiskAgyUsageCache(appDir)
+	if ok && diskUsage.FetchedAt.After(mem.Usage.FetchedAt) {
+		return AgyUsageSnapshot{
+			Usage:     diskUsage,
+			Available: mem.Available,
+		}
+	}
+	return mem
+}
+
 func shouldReplaceServer(cur, next UsageSnapshot) bool {
 	if next.Usage.FetchedAt.After(cur.Usage.FetchedAt) {
 		return true
@@ -413,6 +645,20 @@ func shouldReplaceServer(cur, next UsageSnapshot) bool {
 		return true
 	}
 	if next.Usage.FetchedAt.Equal(cur.Usage.FetchedAt) && (next.Note != cur.Note || next.Stale != cur.Stale) {
+		return true
+	}
+	return false
+}
+
+func shouldReplaceAgyServer(cur, next AgyUsageSnapshot) bool {
+	if next.Usage.FetchedAt.After(cur.Usage.FetchedAt) {
+		return true
+	}
+	if cur.Usage.FetchedAt.IsZero() {
+		return true
+	}
+	if next.Usage.FetchedAt.Equal(cur.Usage.FetchedAt) &&
+		(next.Note != cur.Note || next.Stale != cur.Stale || next.Available != cur.Available) {
 		return true
 	}
 	return false
@@ -434,6 +680,26 @@ func readDiskUsageCache(appDir string) (ServerUsage, bool) {
 	if err := json.Unmarshal(data, &u); err != nil || u.FetchedAt.IsZero() {
 		moduleLog("ui").Warn("cache usage trên đĩa hỏng, bỏ qua", "path", path)
 		return ServerUsage{}, false
+	}
+	return u, true
+}
+
+func readDiskAgyUsageCache(appDir string) (AgyServerUsage, bool) {
+	if appDir == "" {
+		return AgyServerUsage{}, false
+	}
+	path := filepath.Join(appDir, "agy_usage.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			moduleLog("ui").Warn("không đọc được cache usage Antigravity trên đĩa", "path", path, "err", err)
+		}
+		return AgyServerUsage{}, false
+	}
+	var u AgyServerUsage
+	if err := json.Unmarshal(data, &u); err != nil || u.FetchedAt.IsZero() {
+		moduleLog("ui").Warn("cache usage Antigravity trên đĩa hỏng, bỏ qua", "path", path)
+		return AgyServerUsage{}, false
 	}
 	return u, true
 }

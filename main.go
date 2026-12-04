@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -27,6 +28,7 @@ var iconData []byte
 
 func main() {
 	pingOnce := flag.Bool("ping", false, "gửi 1 tin rồi thoát (để test, không mở khay)")
+	pingAgyOnce := flag.Bool("ping-agy", false, "gửi 1 tin Antigravity (Gemini + Claude/GPT) rồi thoát")
 	showUsage := flag.Bool("usage", false, "in usage phiên hiện tại rồi thoát")
 	openUI := flag.Bool("ui", false, "mở cửa sổ giao diện gogpu/ui")
 	flag.Parse()
@@ -45,21 +47,27 @@ func main() {
 		log.Error("không có thư mục dữ liệu", "err", err)
 		os.Exit(1)
 	}
-	store := NewStateStore(dir + `\state.json`)
+	store := NewStateStore(filepath.Join(dir, "state.json"))
+	agyGeminiStore := NewStateStore(filepath.Join(dir, "agy_gemini_state.json"))
+	agy3PStore := NewStateStore(filepath.Join(dir, "agy_3p_state.json"))
+	agyUsage := NewDefaultAgyUsageClient(dir)
 
 	switch {
 	case *pingOnce:
 		runPingOnce(store)
 		return
+	case *pingAgyOnce:
+		runPingAgyOnce(agyGeminiStore, agy3PStore)
+		return
 	case *showUsage:
-		printUsage()
+		printUsage(agyUsage)
 		return
 	case *openUI:
 		usage, err := NewDefaultUsageClient(dir)
 		if err != nil {
 			log.Warn("tắt tính năng usage từ server", "err", err)
 		}
-		runUIApp(dir, store, usage)
+		runUIApp(dir, store, usage, agyGeminiStore, agy3PStore, agyUsage)
 		return
 	}
 
@@ -71,7 +79,12 @@ func main() {
 		}
 		return
 	}
-	app := &trayApp{store: store}
+	app := &trayApp{
+		store:          store,
+		agyGeminiStore: agyGeminiStore,
+		agy3PStore:     agy3PStore,
+		agyUsage:       agyUsage,
+	}
 	if app.usage, err = NewDefaultUsageClient(dir); err != nil {
 		log.Warn("tắt tính năng usage từ server", "err", err)
 	}
@@ -122,22 +135,49 @@ func runPingOnce(store *StateStore) {
 	}
 }
 
-func printUsage() {
-	root, err := claudeProjectsDir()
-	if err == nil {
-		var u SessionUsage
-		if u, err = ReadUsage(root, nowFunc()); err == nil {
-			if !u.Active {
-				fmt.Println("Chưa có phiên nào đang mở")
-				return
-			}
-			fmt.Printf("tokens=%d (%s) start=%s end=%s\n", u.Tokens, formatTokens(u.Tokens),
-				u.Start.Format(time.RFC3339), u.End.Format(time.RFC3339))
-			return
-		}
+func runPingAgyOnce(geminiStore, thirdPartyStore *StateStore) {
+	log := moduleLog("main")
+	ctx := context.Background()
+	failed := false
+	if err := NewScheduler(geminiStore, PingAgyGemini, nil).PingNow(ctx); err != nil {
+		log.Error("gửi Antigravity Gemini thất bại", "err", err)
+		failed = true
 	}
-	moduleLog("main").Error("không đọc được usage", "err", err)
-	os.Exit(1)
+	if err := NewScheduler(thirdPartyStore, PingAgyThirdParty, nil).PingNow(ctx); err != nil {
+		log.Error("gửi Antigravity Claude/GPT thất bại", "err", err)
+		failed = true
+	}
+	if failed {
+		os.Exit(1)
+	}
+}
+
+func printUsage(agyUsage *AgyUsageClient) {
+	root, err := claudeProjectsDir()
+	if err != nil {
+		moduleLog("main").Error("không đọc được usage", "err", err)
+		os.Exit(1)
+	}
+	u, err := ReadUsage(root, nowFunc())
+	if err != nil {
+		moduleLog("main").Error("không đọc được usage", "err", err)
+		os.Exit(1)
+	}
+	if !u.Active {
+		fmt.Println("Chưa có phiên nào đang mở")
+	} else {
+		fmt.Printf("tokens=%d (%s) start=%s end=%s\n", u.Tokens, formatTokens(u.Tokens),
+			u.Start.Format(time.RFC3339), u.End.Format(time.RFC3339))
+	}
+	if agyUsage != nil && AgyAvailable() {
+		snap := agyUsage.Refresh(context.Background())
+		fmt.Println(formatAgyCLIUsage("AGY Gemini", snap.GroupSnapshot(AgyGroupGemini)))
+		fmt.Println(formatAgyCLIUsage("AGY Claude/GPT", snap.GroupSnapshot(AgyGroupThirdParty)))
+	}
+}
+
+func formatAgyCLIUsage(label string, s UsageSnapshot) string {
+	return fmt.Sprintf("%s: %s | %s", label, s.FiveHourLine(), s.WeekLine())
 }
 
 // openWithShell mở URL/file bằng ứng dụng mặc định, không bật cửa sổ console.

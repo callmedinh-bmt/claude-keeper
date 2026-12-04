@@ -24,6 +24,12 @@ type trayApp struct {
 
 	usage *UsageClient // nil nếu không xác định được đường dẫn credentials
 
+	agyGeminiStore *StateStore
+	agy3PStore     *StateStore
+	agyGeminiSched *Scheduler
+	agy3PSched     *Scheduler
+	agyUsage       *AgyUsageClient
+
 	// Làm mới khi người dùng rê chuột/mở menu: tối đa 1 lần chạy cùng lúc, cách nhau >= hoverRefreshGap.
 	tipMu     sync.Mutex
 	lastTip   string
@@ -34,6 +40,10 @@ type trayApp struct {
 
 	fiveItem, weekItem, usageNoteItem  *systray.MenuItem
 	usageItem, nextItem, autostartItem *systray.MenuItem
+
+	agyGeminiFiveItem, agyGeminiWeekItem, agyGeminiNextItem *systray.MenuItem
+	agy3PFiveItem, agy3PWeekItem, agy3PNextItem             *systray.MenuItem
+	agyNoteItem                                             *systray.MenuItem
 }
 
 func (a *trayApp) onReady() {
@@ -62,8 +72,27 @@ func (a *trayApp) onReady() {
 	a.nextItem = systray.AddMenuItem("Gửi tiếp lúc: --:--", "")
 	a.nextItem.Disable()
 	systray.AddSeparator()
+
+	a.agyGeminiFiveItem = systray.AddMenuItem("AGY Gemini 5h: --", "")
+	a.agyGeminiFiveItem.Disable()
+	a.agyGeminiWeekItem = systray.AddMenuItem("AGY Gemini Tuần: --", "")
+	a.agyGeminiWeekItem.Disable()
+	a.agyGeminiNextItem = systray.AddMenuItem("AGY Gemini gửi tiếp: --:--", "")
+	a.agyGeminiNextItem.Disable()
+	a.agy3PFiveItem = systray.AddMenuItem("AGY Claude/GPT 5h: --", "")
+	a.agy3PFiveItem.Disable()
+	a.agy3PWeekItem = systray.AddMenuItem("AGY Claude/GPT Tuần: --", "")
+	a.agy3PWeekItem.Disable()
+	a.agy3PNextItem = systray.AddMenuItem("AGY Claude/GPT gửi tiếp: --:--", "")
+	a.agy3PNextItem.Disable()
+	a.agyNoteItem = systray.AddMenuItem("", "")
+	a.agyNoteItem.Disable()
+	a.agyNoteItem.Hide()
+	systray.AddSeparator()
+
 	refreshUsageItem := systray.AddMenuItem("Làm mới usage", "Lấy lại % usage từ server")
-	pingItem := systray.AddMenuItem("Mở phiên ngay", "Gửi 1 tin để mở phiên 5 giờ mới")
+	pingItem := systray.AddMenuItem("Mở phiên Claude ngay", "Gửi 1 tin để mở phiên 5 giờ mới cho Claude")
+	pingAgyItem := systray.AddMenuItem("Mở phiên AGY ngay", "Gửi 1 tin mở phiên 5 giờ cho Antigravity (Gemini + Claude/GPT)")
 	usagePageItem := systray.AddMenuItem("Mở trang Usage (claude.ai)", "")
 	a.autostartItem = systray.AddMenuItemCheckbox("Tự chạy khi bật máy", "", AutostartEnabled())
 	logItem := systray.AddMenuItem("Xem log", "")
@@ -75,11 +104,16 @@ func (a *trayApp) onReady() {
 		a.sched.SetResetSource(a.usage)
 	}
 	go a.sched.Run(ctx)
+
+	a.initAgySchedulers(ctx)
 	a.refresh()
 	if a.usage != nil {
 		a.applyServerUsage(a.usage.Snapshot()) // hiện ngay số từ cache
-		go a.refreshServerUsage(ctx)
 	}
+	if a.agyUsage != nil {
+		a.applyAgyUsage(a.agyUsage.Snapshot())
+	}
+	go a.refreshAllUsage(ctx)
 
 	// Hook do bản systray đã vá (third_party/systray) cung cấp; chạy trên luồng UI nên phải trả về ngay.
 	systray.SetOnHover(func() {
@@ -103,14 +137,14 @@ func (a *trayApp) onReady() {
 			case <-ticker.C:
 				a.refresh()
 			case <-usageTicker.C:
-				go a.refreshServerUsage(ctx)
+				go a.refreshAllUsage(ctx)
 			case <-openUIItem.ClickedCh:
 				if err := launchUIProcess(); err != nil {
 					log.Error("không mở được bảng điều khiển", "err", err)
 				}
 			case <-refreshUsageItem.ClickedCh:
 				// Gọi mạng tối đa 15 giây nên phải chạy riêng; UsageClient tự chặn bấm dồn (< 60 giây).
-				go a.refreshServerUsage(ctx)
+				go a.refreshAllUsage(ctx)
 			case <-pingItem.ClickedCh:
 				// Chạy trong goroutine riêng để menu không bị đơ trong lúc chờ claude.
 				go func() {
@@ -118,6 +152,8 @@ func (a *trayApp) onReady() {
 						log.Error("mở phiên thủ công thất bại", "err", err)
 					}
 				}()
+			case <-pingAgyItem.ClickedCh:
+				go a.pingAgyNow(ctx)
 			case <-usagePageItem.ClickedCh:
 				if err := openWithShell(usageURL); err != nil {
 					log.Error("không mở được trang usage", "err", err)
@@ -166,7 +202,7 @@ func (a *trayApp) requestFresh() {
 	go func() {
 		defer a.releaseFresh()
 		a.refresh()
-		a.refreshServerUsage(ctx)
+		a.refreshAllUsage(ctx)
 	}()
 }
 
@@ -176,11 +212,88 @@ func (a *trayApp) showCached() {
 	if a.usage != nil {
 		a.applyServerUsage(a.usage.Snapshot())
 	}
+	if a.agyUsage != nil {
+		a.applyAgyUsage(a.agyUsage.Snapshot())
+	}
 }
 
 func (a *trayApp) updateNext() {
 	a.nextItem.SetTitle("Gửi tiếp lúc: " + a.sched.NextPing().Format("15:04"))
+	a.updateAgyNext()
 	a.updateTooltip()
+}
+
+func (a *trayApp) initAgySchedulers(ctx context.Context) {
+	if a.agyGeminiStore != nil {
+		a.agyGeminiSched = NewScheduler(a.agyGeminiStore, PingAgyGemini, a.onAgySchedulerEvent)
+		if a.agyUsage != nil {
+			a.agyGeminiSched.SetResetSource(a.agyUsage.ResetSource(AgyGroupGemini))
+		}
+	}
+	if a.agy3PStore != nil {
+		a.agy3PSched = NewScheduler(a.agy3PStore, PingAgyThirdParty, a.onAgySchedulerEvent)
+		if a.agyUsage != nil {
+			a.agy3PSched.SetResetSource(a.agyUsage.ResetSource(AgyGroupThirdParty))
+		}
+	}
+	if !AgyAvailable() {
+		return
+	}
+	if a.agyGeminiSched != nil {
+		go a.agyGeminiSched.Run(ctx)
+	}
+	if a.agy3PSched != nil {
+		go a.agy3PSched.Run(ctx)
+	}
+}
+
+func (a *trayApp) updateAgyNext() {
+	if a.agyGeminiNextItem == nil || a.agy3PNextItem == nil {
+		return
+	}
+	if !AgyAvailable() {
+		a.agyGeminiNextItem.SetTitle("AGY Gemini gửi tiếp: --:--")
+		a.agy3PNextItem.SetTitle("AGY Claude/GPT gửi tiếp: --:--")
+		return
+	}
+	if a.agyGeminiSched != nil {
+		a.agyGeminiNextItem.SetTitle("AGY Gemini gửi tiếp: " + a.agyGeminiSched.NextPing().Format("15:04"))
+	}
+	if a.agy3PSched != nil {
+		a.agy3PNextItem.SetTitle("AGY Claude/GPT gửi tiếp: " + a.agy3PSched.NextPing().Format("15:04"))
+	}
+}
+
+func (a *trayApp) pingAgyNow(ctx context.Context) {
+	log := moduleLog("tray")
+	if !AgyAvailable() {
+		log.Warn("không thể mở phiên AGY vì chưa cài Antigravity CLI")
+		if a.agyNoteItem != nil {
+			a.agyNoteItem.SetTitle(noteAgyNotFound)
+			a.agyNoteItem.Show()
+		}
+		return
+	}
+	var wg sync.WaitGroup
+	if a.agyGeminiSched != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := a.agyGeminiSched.PingNow(ctx); err != nil {
+				log.Error("mở phiên AGY Gemini thủ công thất bại", "err", err)
+			}
+		}()
+	}
+	if a.agy3PSched != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := a.agy3PSched.PingNow(ctx); err != nil {
+				log.Error("mở phiên AGY Claude/GPT thủ công thất bại", "err", err)
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 // maxTooltipRunes: đo thực tế trên Windows, tooltip bị cắt ở 64 ký tự (kể cả dấu xuống dòng) dù struct có chỗ cho 128.
@@ -273,6 +386,26 @@ func (a *trayApp) refresh() {
 	a.usageItem.SetTitle("Usage: lỗi đọc dữ liệu (xem log)")
 }
 
+// refreshAllUsage làm mới song song usage của Claude và Antigravity CLI.
+func (a *trayApp) refreshAllUsage(ctx context.Context) {
+	var wg sync.WaitGroup
+	if a.usage != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			a.refreshServerUsage(ctx)
+		}()
+	}
+	if a.agyUsage != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			a.refreshAgyUsage(ctx)
+		}()
+	}
+	wg.Wait()
+}
+
 // refreshServerUsage lấy usage từ server rồi cập nhật menu và icon.
 func (a *trayApp) refreshServerUsage(ctx context.Context) {
 	if a.usage == nil {
@@ -280,6 +413,14 @@ func (a *trayApp) refreshServerUsage(ctx context.Context) {
 	}
 	a.applyServerUsage(a.usage.Refresh(ctx))
 	a.updateNext() // giờ "Gửi tiếp lúc" phụ thuộc giờ reset vừa lấy
+}
+
+func (a *trayApp) refreshAgyUsage(ctx context.Context) {
+	if a.agyUsage == nil {
+		return
+	}
+	a.applyAgyUsage(a.agyUsage.Refresh(ctx))
+	a.updateAgyNext()
 }
 
 func (a *trayApp) applyServerUsage(s UsageSnapshot) {
@@ -295,11 +436,41 @@ func (a *trayApp) applyServerUsage(s UsageSnapshot) {
 	a.updateTooltip()
 }
 
+func (a *trayApp) applyAgyUsage(s AgyUsageSnapshot) {
+	if a.agyGeminiFiveItem == nil {
+		return
+	}
+	gem := s.GroupSnapshot(AgyGroupGemini)
+	tp := s.GroupSnapshot(AgyGroupThirdParty)
+	a.agyGeminiFiveItem.SetTitle("AGY Gemini " + gem.FiveHourLine())
+	a.agyGeminiWeekItem.SetTitle("AGY Gemini " + gem.WeekLine())
+	a.agy3PFiveItem.SetTitle("AGY Claude/GPT " + tp.FiveHourLine())
+	a.agy3PWeekItem.SetTitle("AGY Claude/GPT " + tp.WeekLine())
+
+	note := s.Note
+	if note == "" && !s.Available {
+		note = noteAgyNotFound
+	}
+	if note != "" {
+		a.agyNoteItem.SetTitle(note)
+		a.agyNoteItem.Show()
+	} else {
+		a.agyNoteItem.Hide()
+	}
+}
+
 // onSchedulerEvent chạy sau mỗi lần gửi hoặc xác minh: số usage có thể vừa đổi nên cập nhật cả 2 phần menu.
 func (a *trayApp) onSchedulerEvent() {
 	a.refresh()
 	if a.usage != nil {
 		a.applyServerUsage(a.usage.Snapshot())
+	}
+}
+
+func (a *trayApp) onAgySchedulerEvent() {
+	a.updateAgyNext()
+	if a.agyUsage != nil {
+		a.applyAgyUsage(a.agyUsage.Snapshot())
 	}
 }
 
