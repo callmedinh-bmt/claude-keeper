@@ -6,10 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-
-	"github.com/gogpu/ui/theme"
-	"github.com/gogpu/ui/theme/material3"
-	"github.com/gogpu/ui/widget"
 )
 
 // ThemeMode là chế độ giao diện sáng hoặc tối.
@@ -80,85 +76,135 @@ func SaveUISettings(path string, s UISettings) error {
 	return nil
 }
 
+// UIColor lưu màu dạng ARGB 32-bit (0xAARRGGBB) dùng trực tiếp cho GDI+ Flat API.
+type UIColor uint32
+
+// HexColor tạo UIColor đục (alpha=255) từ mã màu RGB 24-bit (0xRRGGBB).
+func HexColor(rgb uint32) UIColor {
+	return UIColor(0xFF000000 | (rgb & 0x00FFFFFF))
+}
+
+// ARGBColor tạo UIColor từ 4 kênh a, r, g, b.
+func ARGBColor(a, r, g, b uint8) UIColor {
+	return UIColor(uint32(a)<<24 | uint32(r)<<16 | uint32(g)<<8 | uint32(b))
+}
+
+// WithAlpha trả về màu mới với kênh alpha thay đổi.
+func (c UIColor) WithAlpha(a uint8) UIColor {
+	return UIColor((uint32(a) << 24) | (uint32(c) & 0x00FFFFFF))
+}
+
+// COLORREF chuyển sang định dạng 0x00BBGGRR của Win32 GDI.
+func (c UIColor) COLORREF() uint32 {
+	r := (uint32(c) >> 16) & 0xFF
+	g := (uint32(c) >> 8) & 0xFF
+	b := uint32(c) & 0xFF
+	return (b << 16) | (g << 8) | r
+}
+
 // uiPalette gom toàn bộ token màu cho giao diện theo từng chế độ sáng/tối.
 type uiPalette struct {
-	Mode          ThemeMode
-	Canvas        widget.Color
-	Surface       widget.Color
-	SurfaceSubtle widget.Color
-	Border        widget.Color
-	Divider       widget.Color
-	TextPrimary   widget.Color
-	TextSecondary widget.Color
-	TextMuted     widget.Color
-	Accent        widget.Color
-	Track         widget.Color
-	Success       widget.Color
-	Warning       widget.Color
-	Danger        widget.Color
-	Info          widget.Color
-	NoticeBg      widget.Color
-	NoticeBorder  widget.Color
-	NoticeText    widget.Color
-	ErrorBg       widget.Color
-	ErrorBorder   widget.Color
-	ErrorText     widget.Color
+	Mode             ThemeMode
+	Canvas           UIColor
+	Surface          UIColor
+	SurfaceSubtle    UIColor
+	SurfaceHover     UIColor
+	Border           UIColor
+	Divider          UIColor
+	TextPrimary      UIColor
+	TextSecondary    UIColor
+	TextMuted        UIColor
+	Accent           UIColor
+	AccentHover      UIColor
+	AccentText       UIColor
+	ButtonTonalBg    UIColor
+	ButtonTonalHover UIColor
+	Track            UIColor
+	ScrollTrack      UIColor
+	ScrollThumb      UIColor
+	ScrollThumbHover UIColor
+	Success          UIColor
+	Warning          UIColor
+	Danger           UIColor
+	Info             UIColor
+	NoticeBg         UIColor
+	NoticeBorder     UIColor
+	NoticeText       UIColor
+	ErrorBg          UIColor
+	ErrorBorder      UIColor
+	ErrorText        UIColor
 }
 
 // paletteFor trả về bảng màu tương ứng với chế độ giao diện (đảm bảo tương phản >= 4.5:1).
 func paletteFor(mode ThemeMode) uiPalette {
 	if NormalizeThemeMode(mode) == ThemeLight {
 		return uiPalette{
-			Mode:          ThemeLight,
-			Canvas:        widget.Hex(0xF6F5F1),
-			Surface:       widget.Hex(0xFFFFFF),
-			SurfaceSubtle: widget.Hex(0xEFECE5),
-			Border:        widget.Hex(0xE2DFD7),
-			Divider:       widget.Hex(0xEAE7E0),
-			TextPrimary:   widget.Hex(0x1A1918),
-			TextSecondary: widget.Hex(0x57534E),
-			TextMuted:     widget.Hex(0x78716C),
-			Accent:        widget.Hex(0xC2593A),
-			Track:         widget.Hex(0xE7E5E0),
-			Success:       widget.Hex(0x059669),
-			Warning:       widget.Hex(0xD97706),
-			Danger:        widget.Hex(0xDC2626),
-			Info:          widget.Hex(0x2563EB),
-			NoticeBg:      widget.Hex(0xFEF3C7),
-			NoticeBorder:  widget.Hex(0xF59E0B),
-			NoticeText:    widget.Hex(0x92400E),
-			ErrorBg:       widget.Hex(0xFEE2E2),
-			ErrorBorder:   widget.Hex(0xEF4444),
-			ErrorText:     widget.Hex(0x991B1B),
+			Mode:             ThemeLight,
+			Canvas:           HexColor(0xF6F5F1),
+			Surface:          HexColor(0xFFFFFF),
+			SurfaceSubtle:    HexColor(0xEFECE5),
+			SurfaceHover:     HexColor(0xEAE6DD),
+			Border:           HexColor(0xE2DFD7),
+			Divider:          HexColor(0xEAE7E0),
+			TextPrimary:      HexColor(0x1A1918),
+			TextSecondary:    HexColor(0x57534E),
+			TextMuted:        HexColor(0x78716C),
+			Accent:           HexColor(0xC2593A),
+			AccentHover:      HexColor(0xA94A2E),
+			AccentText:       HexColor(0xFFFFFF),
+			ButtonTonalBg:    HexColor(0xECE8E0),
+			ButtonTonalHover: HexColor(0xE1DCD2),
+			Track:            HexColor(0xE7E5E0),
+			ScrollTrack:      HexColor(0xECE9E2),
+			ScrollThumb:      HexColor(0xC4BFB6),
+			ScrollThumbHover: HexColor(0x9E988E),
+			Success:          HexColor(0x059669),
+			Warning:          HexColor(0xD97706),
+			Danger:           HexColor(0xDC2626),
+			Info:             HexColor(0x2563EB),
+			NoticeBg:         HexColor(0xFEF3C7),
+			NoticeBorder:     HexColor(0xF59E0B),
+			NoticeText:       HexColor(0x92400E),
+			ErrorBg:          HexColor(0xFEE2E2),
+			ErrorBorder:      HexColor(0xEF4444),
+			ErrorText:        HexColor(0x991B1B),
 		}
 	}
 	return uiPalette{
-		Mode:          ThemeDark,
-		Canvas:        widget.Hex(0x141517),
-		Surface:       widget.Hex(0x1C1E22),
-		SurfaceSubtle: widget.Hex(0x23262C),
-		Border:        widget.Hex(0x2B2F36),
-		Divider:       widget.Hex(0x262A31),
-		TextPrimary:   widget.Hex(0xF3F4F6),
-		TextSecondary: widget.Hex(0xA1A7B3),
-		TextMuted:     widget.Hex(0x7B8290),
-		Accent:        widget.Hex(0xD97757),
-		Track:         widget.Hex(0x2A2E37),
-		Success:       widget.Hex(0x34D399),
-		Warning:       widget.Hex(0xFBBF24),
-		Danger:        widget.Hex(0xF87171),
-		Info:          widget.Hex(0x60A5FA),
-		NoticeBg:      widget.Hex(0x2B2114),
-		NoticeBorder:  widget.Hex(0x854D0E),
-		NoticeText:    widget.Hex(0xFDE68A),
-		ErrorBg:       widget.Hex(0x2D191B),
-		ErrorBorder:   widget.Hex(0x991B1B),
-		ErrorText:     widget.Hex(0xFCA5A5),
+		Mode:             ThemeDark,
+		Canvas:           HexColor(0x141517),
+		Surface:          HexColor(0x1C1E22),
+		SurfaceSubtle:    HexColor(0x23262C),
+		SurfaceHover:     HexColor(0x2A2E36),
+		Border:           HexColor(0x2B2F36),
+		Divider:          HexColor(0x262A31),
+		TextPrimary:      HexColor(0xF3F4F6),
+		TextSecondary:    HexColor(0xA1A7B3),
+		TextMuted:        HexColor(0x7B8290),
+		Accent:           HexColor(0xD97757),
+		AccentHover:      HexColor(0xE58768),
+		AccentText:       HexColor(0x141517),
+		ButtonTonalBg:    HexColor(0x262A32),
+		ButtonTonalHover: HexColor(0x313640),
+		Track:            HexColor(0x2A2E37),
+		ScrollTrack:      HexColor(0x1C1E22),
+		ScrollThumb:      HexColor(0x3D434E),
+		ScrollThumbHover: HexColor(0x555D6B),
+		Success:          HexColor(0x34D399),
+		Warning:          HexColor(0xFBBF24),
+		Danger:           HexColor(0xF87171),
+		Info:             HexColor(0x60A5FA),
+		NoticeBg:         HexColor(0x2B2114),
+		NoticeBorder:     HexColor(0x854D0E),
+		NoticeText:       HexColor(0xFDE68A),
+		ErrorBg:          HexColor(0x2D191B),
+		ErrorBorder:      HexColor(0x991B1B),
+		ErrorText:        HexColor(0xFCA5A5),
 	}
 }
 
 // usageStatusColor chọn màu biểu thị mức sử dụng theo ngưỡng phần trăm.
-func usageStatusColor(pct float64, ok bool, p uiPalette) widget.Color {
+func usageStatusColor(pct float64, ok bool, p uiPalette) UIColor {
 	if !ok {
 		return p.TextMuted
 	}
@@ -169,16 +215,4 @@ func usageStatusColor(pct float64, ok bool, p uiPalette) widget.Color {
 		return p.Warning
 	}
 	return p.Success
-}
-
-// buildMaterialTheme tạo bộ Material 3 theme và generic theme từ màu nhấn của palette.
-func buildMaterialTheme(mode ThemeMode) (*material3.Theme, *theme.Theme) {
-	p := paletteFor(mode)
-	var m3 *material3.Theme
-	if p.Mode == ThemeLight {
-		m3 = material3.New(p.Accent)
-	} else {
-		m3 = material3.NewDark(p.Accent)
-	}
-	return m3, m3.AsTheme()
 }

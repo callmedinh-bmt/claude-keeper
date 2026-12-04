@@ -10,13 +10,15 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime/debug"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/quick"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 // --- Property-based tests (testing/quick) ---
@@ -704,7 +706,7 @@ func TestPropLogLevelColor(t *testing.T) {
 		p := paletteFor(mode)
 		cases := []struct {
 			level LogLevel
-			want  any
+			want  UIColor
 		}{
 			{LogLevelError, p.Danger},
 			{LogLevelWarn, p.Warning},
@@ -863,131 +865,6 @@ func TestReadRecentLogs(t *testing.T) {
 	})
 }
 
-func TestConfigureUIRuntime(t *testing.T) {
-	restoreEnv := func(t *testing.T, key string) {
-		t.Helper()
-		orig, ok := os.LookupEnv(key)
-		t.Cleanup(func() {
-			if ok {
-				_ = os.Setenv(key, orig)
-			} else {
-				_ = os.Unsetenv(key)
-			}
-		})
-	}
-
-	t.Run("defaults_when_env_empty", func(t *testing.T) {
-		t.Setenv("GOGPU_GRAPHICS_API", "")
-		t.Setenv("GOGPU_RENDER_MODE", "")
-		t.Setenv("GOGPU_TEXT_MODE", "")
-		t.Setenv("GOGC", "")
-
-		origGC := debug.SetGCPercent(100)
-		t.Cleanup(func() { debug.SetGCPercent(origGC) })
-
-		configureUIRuntime()
-
-		if got := os.Getenv("GOGPU_GRAPHICS_API"); got != "dx12" {
-			t.Errorf("GOGPU_GRAPHICS_API = %q, muốn %q", got, "dx12")
-		}
-		if got := os.Getenv("GOGPU_RENDER_MODE"); got != "cpu" {
-			t.Errorf("GOGPU_RENDER_MODE = %q, muốn %q", got, "cpu")
-		}
-		if got := os.Getenv("GOGPU_TEXT_MODE"); got != "vector" {
-			t.Errorf("GOGPU_TEXT_MODE = %q, muốn %q", got, "vector")
-		}
-		if gotGC := debug.SetGCPercent(origGC); gotGC != 100 {
-			t.Errorf("GC percent = %d, muốn 100 (không được siết GOGC)", gotGC)
-		}
-	})
-
-	t.Run("preserves_existing_env", func(t *testing.T) {
-		t.Setenv("GOGPU_GRAPHICS_API", "vulkan")
-		t.Setenv("GOGPU_RENDER_MODE", "gpu")
-		t.Setenv("GOGPU_TEXT_MODE", "bitmap")
-		t.Setenv("GOGC", "80")
-
-		origGC := debug.SetGCPercent(80)
-		t.Cleanup(func() { debug.SetGCPercent(origGC) })
-
-		configureUIRuntime()
-
-		if got := os.Getenv("GOGPU_GRAPHICS_API"); got != "vulkan" {
-			t.Errorf("GOGPU_GRAPHICS_API = %q, muốn %q", got, "vulkan")
-		}
-		if got := os.Getenv("GOGPU_RENDER_MODE"); got != "gpu" {
-			t.Errorf("GOGPU_RENDER_MODE = %q, muốn %q", got, "gpu")
-		}
-		if got := os.Getenv("GOGPU_TEXT_MODE"); got != "bitmap" {
-			t.Errorf("GOGPU_TEXT_MODE = %q, muốn %q", got, "bitmap")
-		}
-		if got := os.Getenv("GOGC"); got != "80" {
-			t.Errorf("GOGC = %q, muốn %q", got, "80")
-		}
-		if gotGC := debug.SetGCPercent(origGC); gotGC != 80 {
-			t.Errorf("GC percent = %d, muốn 80 (không được ghi đè khi GOGC đã đặt)", gotGC)
-		}
-	})
-
-	t.Run("property_partial_env_overrides", func(t *testing.T) {
-		for _, k := range []string{"GOGPU_GRAPHICS_API", "GOGPU_RENDER_MODE", "GOGPU_TEXT_MODE", "GOGC"} {
-			restoreEnv(t, k)
-		}
-		origGC := debug.SetGCPercent(100)
-		t.Cleanup(func() { debug.SetGCPercent(origGC) })
-
-		cleanVal := func(s string, empty bool) string {
-			if empty {
-				return ""
-			}
-			s = strings.ReplaceAll(s, "\x00", "")
-			if s == "" {
-				return "custom"
-			}
-			return s
-		}
-
-		prop := func(e1, e2, e3, e4 bool, v1, v2, v3, v4 string) bool {
-			a1 := cleanVal(v1, e1)
-			a2 := cleanVal(v2, e2)
-			a3 := cleanVal(v3, e3)
-			a4 := cleanVal(v4, e4)
-
-			_ = os.Setenv("GOGPU_GRAPHICS_API", a1)
-			_ = os.Setenv("GOGPU_RENDER_MODE", a2)
-			_ = os.Setenv("GOGPU_TEXT_MODE", a3)
-			_ = os.Setenv("GOGC", a4)
-			debug.SetGCPercent(100)
-
-			configureUIRuntime()
-
-			want1 := a1
-			if want1 == "" {
-				want1 = "dx12"
-			}
-			want2 := a2
-			if want2 == "" {
-				want2 = "cpu"
-			}
-			want3 := a3
-			if want3 == "" {
-				want3 = "vector"
-			}
-			wantGC := 100
-			gotGC := debug.SetGCPercent(origGC)
-
-			return os.Getenv("GOGPU_GRAPHICS_API") == want1 &&
-				os.Getenv("GOGPU_RENDER_MODE") == want2 &&
-				os.Getenv("GOGPU_TEXT_MODE") == want3 &&
-				os.Getenv("GOGC") == a4 &&
-				gotGC == wantGC
-		}
-		if err := quick.Check(prop, &quick.Config{MaxCount: 100}); err != nil {
-			t.Fatalf("configureUIRuntime vi phạm invariant: %v", err)
-		}
-	})
-}
-
 func TestLogFileChanged(t *testing.T) {
 	t.Run("empty_path", func(t *testing.T) {
 		for _, hasPrev := range []bool{false, true} {
@@ -1124,4 +1001,604 @@ func TestLogFileChanged(t *testing.T) {
 			t.Fatalf("logFileChanged (file không tồn tại) vi phạm invariant: %v", err)
 		}
 	})
+}
+
+// --- Property-based & edge-case tests: Win32 GDI/GDI+ UI ---
+
+func TestPropUIColor(t *testing.T) {
+	prop := func(a, r, g, b, a2 uint8, rawRGB uint32) bool {
+		// ARGBColor phải bảo toàn chính xác 4 kênh a, r, g, b.
+		c := ARGBColor(a, r, g, b)
+		gotA := uint8(uint32(c) >> 24)
+		gotR := uint8((uint32(c) >> 16) & 0xFF)
+		gotG := uint8((uint32(c) >> 8) & 0xFF)
+		gotB := uint8(uint32(c) & 0xFF)
+		if gotA != a || gotR != r || gotG != g || gotB != b {
+			return false
+		}
+
+		// WithAlpha chỉ đổi kênh alpha, giữ nguyên RGB.
+		c2 := c.WithAlpha(a2)
+		if uint8(uint32(c2)>>24) != a2 || (uint32(c2)&0x00FFFFFF) != (uint32(c)&0x00FFFFFF) {
+			return false
+		}
+
+		// COLORREF phải ở định dạng 0x00BBGGRR và độc lập với kênh alpha.
+		wantRef := (uint32(b) << 16) | (uint32(g) << 8) | uint32(r)
+		if c.COLORREF() != wantRef || c2.COLORREF() != wantRef || (c.COLORREF()&0xFF000000) != 0 {
+			return false
+		}
+
+		// HexColor luôn đặt alpha=0xFF và chỉ lấy 24-bit thấp của rawRGB.
+		hx := HexColor(rawRGB)
+		if uint8(uint32(hx)>>24) != 0xFF || (uint32(hx)&0x00FFFFFF) != (rawRGB&0x00FFFFFF) {
+			return false
+		}
+		return true
+	}
+	if err := quick.Check(prop, &quick.Config{MaxCount: 1000}); err != nil {
+		t.Fatalf("UIColor vi phạm invariant: %v", err)
+	}
+
+	// Kiểm tra trường hợp biên tường minh (đen, trắng, kênh màu riêng lẻ, bit thừa trên 24-bit).
+	if got := HexColor(0x12345678); got != UIColor(0xFF345678) {
+		t.Fatalf("HexColor(0x12345678) = 0x%08X, muốn 0xFF345678", uint32(got))
+	}
+	if got := ARGBColor(0x80, 0x11, 0x22, 0x33).COLORREF(); got != 0x00332211 {
+		t.Fatalf("COLORREF = 0x%08X, muốn 0x00332211", got)
+	}
+	if got := HexColor(0xABCDEF).WithAlpha(0); got != UIColor(0x00ABCDEF) {
+		t.Fatalf("WithAlpha(0) = 0x%08X, muốn 0x00ABCDEF", uint32(got))
+	}
+}
+
+func TestPropVisibleLogRange(t *testing.T) {
+	// Invariant 1: 0 <= start <= end <= total với mọi đầu vào (kể cả số âm, lớn, NaN, ±Inf).
+	propBounds := func(total int16, scrollY, viewportH float32) bool {
+		n := int(total)
+		start, end := visibleLogRange(n, scrollY, viewportH)
+		if n <= 0 {
+			return start == 0 && end == 0
+		}
+		return start >= 0 && start <= end && end <= n
+	}
+	if err := quick.Check(propBounds, &quick.Config{MaxCount: 1000}); err != nil {
+		t.Fatalf("visibleLogRange vi phạm invariant phạm vi: %v", err)
+	}
+
+	// Trường hợp biên đặc biệt cho Invariant 1.
+	nan32 := float32(math.NaN())
+	posInf32 := float32(math.Inf(1))
+	negInf32 := float32(math.Inf(-1))
+	for _, total := range []int{-10, 0, 1, 40} {
+		for _, sy := range []float32{-500, -1, 0, 50, 1e9, nan32, posInf32, negInf32} {
+			for _, vp := range []float32{-100, 0, 1, 22, 200, 1e9, nan32, posInf32, negInf32} {
+				start, end := visibleLogRange(total, sy, vp)
+				if total <= 0 {
+					if start != 0 || end != 0 {
+						t.Fatalf("total=%d sy=%v vp=%v: got (%d, %d), muốn (0, 0)", total, sy, vp, start, end)
+					}
+				} else if start < 0 || start > end || end > total {
+					t.Fatalf("total=%d sy=%v vp=%v: got (%d, %d) ngoài [0, %d]", total, sy, vp, start, end, total)
+				}
+			}
+		}
+	}
+
+	// Invariant 2: khi total > 0, viewportHeight > 0 hữu hạn, scrollY >= 0 hữu hạn,
+	// mọi dòng i cắt vùng (scrollY, scrollY+viewportHeight) đều nằm trong [start, end), không bỏ sót.
+	propCoverage := func(rawTotal uint8, rawScroll, rawVP uint16) bool {
+		total := int(rawTotal)%100 + 1
+		scrollY := float32(rawScroll%4000) * 0.5
+		viewportH := float32(rawVP%1000)*0.5 + 0.5
+		start, end := visibleLogRange(total, scrollY, viewportH)
+		if start < 0 || start > end || end > total {
+			return false
+		}
+		viewTop := float64(scrollY)
+		viewBot := float64(scrollY) + float64(viewportH)
+		for i := 0; i < total; i++ {
+			rowTop := float64(i) * float64(logRowHeight)
+			rowBot := float64(i+1) * float64(logRowHeight)
+			if rowBot > viewTop && rowTop < viewBot {
+				if i < start || i >= end {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	if err := quick.Check(propCoverage, &quick.Config{MaxCount: 1000}); err != nil {
+		t.Fatalf("visibleLogRange bỏ sót dòng đang hiển thị (Invariant 2): %v", err)
+	}
+}
+
+func TestPropClampScrollAndThumb(t *testing.T) {
+	// Property 1: clampScroll luôn trả về 0 <= clamped <= maxScroll hữu hạn;
+	// khi đầu vào hữu hạn không âm thì maxScroll == max(0, contentH - viewportH).
+	propClamp := func(scrollY, contentH, viewportH float32) bool {
+		clamped, maxScroll := clampScroll(scrollY, contentH, viewportH)
+		if !isFinite32(clamped) || !isFinite32(maxScroll) {
+			return false
+		}
+		if maxScroll < 0 || clamped < 0 || clamped > maxScroll {
+			return false
+		}
+		if isFinite32(contentH) && isFinite32(viewportH) && contentH >= 0 && viewportH >= 0 {
+			wantMax := contentH - viewportH
+			if wantMax < 0 {
+				wantMax = 0
+			}
+			if math.Abs(float64(maxScroll-wantMax)) > 1e-4 {
+				return false
+			}
+		}
+		return true
+	}
+	if err := quick.Check(propClamp, &quick.Config{MaxCount: 1000}); err != nil {
+		t.Fatalf("clampScroll vi phạm invariant: %v", err)
+	}
+
+	// Edge cases cho clampScroll (NaN, ±Inf, âm).
+	nan32 := float32(math.NaN())
+	posInf32 := float32(math.Inf(1))
+	negInf32 := float32(math.Inf(-1))
+	for _, sy := range []float32{nan32, negInf32, -50, 0, 100, 1000, posInf32} {
+		for _, ch := range []float32{nan32, negInf32, -10, 0, 500, posInf32} {
+			for _, vh := range []float32{nan32, negInf32, -10, 0, 200, 600, posInf32} {
+				clamped, maxScroll := clampScroll(sy, ch, vh)
+				if !isFinite32(clamped) || !isFinite32(maxScroll) || clamped < 0 || clamped > maxScroll {
+					t.Fatalf("clampScroll(%v, %v, %v) = (%v, %v) không hợp lệ", sy, ch, vh, clamped, maxScroll)
+				}
+			}
+		}
+	}
+
+	// Property 2: computeScrollThumb.
+	propThumb := func(tx, ty, tw, th, rawScroll, rawContent, rawVP uint16) bool {
+		track := uiRect{
+			X: float32(tx % 2000),
+			Y: float32(ty % 2000),
+			W: float32(tw%40) + 1,
+			H: float32(th%2000) + 1,
+		}
+		contentH := float32(rawContent % 10000)
+		viewportH := float32(rawVP % 10000)
+		scrollY := float32(rawScroll%12000) - 500
+
+		thumb := computeScrollThumb(track, scrollY, contentH, viewportH)
+		if contentH <= viewportH {
+			return thumb.IsEmpty()
+		}
+		if thumb.IsEmpty() || !isFinite32(thumb.X) || !isFinite32(thumb.Y) || !isFinite32(thumb.W) || !isFinite32(thumb.H) {
+			return false
+		}
+		if thumb.H <= 0 || thumb.X != track.X || thumb.W != track.W {
+			return false
+		}
+		if thumb.Y < track.Y || thumb.Y+thumb.H > track.Y+track.H+0.01 {
+			return false
+		}
+		return true
+	}
+	if err := quick.Check(propThumb, &quick.Config{MaxCount: 1000}); err != nil {
+		t.Fatalf("computeScrollThumb vi phạm invariant: %v", err)
+	}
+
+	// Edge cases cho computeScrollThumb: track rỗng/non-finite hoặc contentH/viewportH non-finite.
+	badTracks := []uiRect{
+		{},
+		{X: 0, Y: 0, W: 0, H: 100},
+		{X: 0, Y: 0, W: 8, H: -10},
+		{X: nan32, Y: 0, W: 8, H: 100},
+		{X: 0, Y: posInf32, W: 8, H: 100},
+	}
+	for _, tr := range badTracks {
+		if got := computeScrollThumb(tr, 50, 1000, 200); !got.IsEmpty() {
+			t.Fatalf("track không hợp lệ %+v nhưng thumb = %+v", tr, got)
+		}
+	}
+	validTrack := uiRect{X: 10, Y: 10, W: 8, H: 200}
+	if got := computeScrollThumb(validTrack, 0, nan32, 200); !got.IsEmpty() {
+		t.Fatalf("contentH=NaN nhưng thumb = %+v", got)
+	}
+	if got := computeScrollThumb(validTrack, 0, 1000, posInf32); !got.IsEmpty() {
+		t.Fatalf("viewportH=+Inf nhưng thumb = %+v", got)
+	}
+}
+
+func assertRectFinite(t *testing.T, name string, r uiRect) {
+	t.Helper()
+	if !isFinite32(r.X) || !isFinite32(r.Y) || !isFinite32(r.W) || !isFinite32(r.H) {
+		t.Fatalf("rect %s chứa NaN/Inf: %+v", name, r)
+	}
+	if r.W < 0 || r.H < 0 {
+		t.Fatalf("rect %s có kích thước âm: %+v", name, r)
+	}
+}
+
+func assertLayoutFinite(t *testing.T, l uiLayout) {
+	t.Helper()
+	for name, v := range map[string]float32{
+		"ClientW":       l.ClientW,
+		"ClientH":       l.ClientH,
+		"ContentH":      l.ContentH,
+		"ScrollY":       l.ScrollY,
+		"MaxScrollY":    l.MaxScrollY,
+		"LogContentH":   l.LogContentH,
+		"LogScrollY":    l.LogScrollY,
+		"LogMaxScrollY": l.LogMaxScrollY,
+	} {
+		if !isFinite32(v) {
+			t.Fatalf("trường %s chứa NaN/Inf: %v", name, v)
+		}
+	}
+	rects := map[string]uiRect{
+		"MainScrollTrack":       l.MainScrollTrack,
+		"MainScrollThumb":       l.MainScrollThumb,
+		"Header":                l.Header,
+		"Title":                 l.Title,
+		"VersionBadge":          l.VersionBadge,
+		"StatusLine":            l.StatusLine,
+		"ThemeBtn":              l.ThemeBtn,
+		"NoticeBar":             l.NoticeBar,
+		"NoticeText":            l.NoticeText,
+		"UsagePanel":            l.UsagePanel,
+		"ClaudeFivePie.Circle":  l.ClaudeFivePie.Circle,
+		"ClaudeWeekPie.Circle":  l.ClaudeWeekPie.Circle,
+		"SessionPanel":          l.SessionPanel,
+		"AgyPanel":              l.AgyPanel,
+		"AgyGemini.PingBtn":     l.AgyGemini.PingBtn,
+		"AgyThirdParty.PingBtn": l.AgyThirdParty.PingBtn,
+		"ActionsPanel":          l.ActionsPanel,
+		"PingBtn":               l.PingBtn,
+		"RefreshBtn":            l.RefreshBtn,
+		"UsagePageBtn":          l.UsagePageBtn,
+		"OpenLogBtn":            l.OpenLogBtn,
+		"AutostartRow":          l.AutostartRow,
+		"AutostartBox":          l.AutostartBox,
+		"LogsPanel":             l.LogsPanel,
+		"LogsConsole":           l.LogsConsole,
+		"LogsViewport":          l.LogsViewport,
+		"LogScrollTrack":        l.LogScrollTrack,
+		"LogScrollThumb":        l.LogScrollThumb,
+		"Footer":                l.Footer,
+	}
+	for name, r := range rects {
+		assertRectFinite(t, name, r)
+	}
+}
+
+func TestComputeUILayoutAndHitTest(t *testing.T) {
+	sizes := []struct {
+		w, h float32
+	}{
+		{420, 520},
+		{540, 820},
+		{900, 1000},
+	}
+	logCounts := []int{0, 5, 40}
+
+	for _, sz := range sizes {
+		for _, lc := range logCounts {
+			t.Run(fmt.Sprintf("%dx%d_logs%d", int(sz.w), int(sz.h), lc), func(t *testing.T) {
+				base := computeUILayout(sz.w, sz.h, 0, 0, lc)
+				assertLayoutFinite(t, base)
+
+				// Kiểm tra điểm ngoài cửa sổ luôn trả về hitNone.
+				outsidePts := [][2]float32{
+					{-1, 10},
+					{10, -1},
+					{sz.w, 10},
+					{10, sz.h},
+					{sz.w + 50, sz.h + 50},
+					{float32(math.NaN()), 10},
+					{10, float32(math.Inf(1))},
+				}
+				for _, pt := range outsidePts {
+					if got := hitTestLayout(&base, pt[0], pt[1]); got != hitNone {
+						t.Fatalf("điểm ngoài cửa sổ (%v, %v): got hit=%v, muốn hitNone", pt[0], pt[1], got)
+					}
+				}
+				if got := hitTestLayout(nil, 10, 10); got != hitNone {
+					t.Fatalf("hitTestLayout(nil) = %v, muốn hitNone", got)
+				}
+
+				// Với mỗi nút bấm tương tác, cuộn cho tâm nút nằm trong viewport rồi kiểm tra hitTestLayout.
+				buttonSpecs := []struct {
+					name string
+					id   uiHitID
+					pick func(uiLayout) uiRect
+				}{
+					{"ThemeBtn", hitThemeBtn, func(l uiLayout) uiRect { return l.ThemeBtn }},
+					{"AgyGeminiPingBtn", hitAgyGeminiPingBtn, func(l uiLayout) uiRect { return l.AgyGemini.PingBtn }},
+					{"Agy3PPingBtn", hitAgy3PPingBtn, func(l uiLayout) uiRect { return l.AgyThirdParty.PingBtn }},
+					{"PingBtn", hitPingBtn, func(l uiLayout) uiRect { return l.PingBtn }},
+					{"RefreshBtn", hitRefreshBtn, func(l uiLayout) uiRect { return l.RefreshBtn }},
+					{"UsagePageBtn", hitUsagePageBtn, func(l uiLayout) uiRect { return l.UsagePageBtn }},
+					{"OpenLogBtn", hitOpenLogBtn, func(l uiLayout) uiRect { return l.OpenLogBtn }},
+					{"AutostartRow", hitAutostartCheck, func(l uiLayout) uiRect { return l.AutostartRow }},
+				}
+
+				for _, bs := range buttonSpecs {
+					r0 := bs.pick(base)
+					if r0.IsEmpty() {
+						t.Fatalf("nút %s có rect rỗng ở %dx%d", bs.name, int(sz.w), int(sz.h))
+					}
+					// Cuộn để đưa nút vào giữa viewport (nếu cần).
+					targetScroll := r0.Y + r0.H/2 - sz.h/2
+					scrolled := computeUILayout(sz.w, sz.h, targetScroll, 0, lc)
+					assertLayoutFinite(t, scrolled)
+					r := bs.pick(scrolled)
+					cx := r.X + r.W/2
+					cy := r.Y + r.H/2
+					if got := hitTestLayout(&scrolled, cx, cy); got != bs.id {
+						t.Fatalf("hit-test %s tại tâm (%.1f, %.1f): got %v, muốn %v (rect=%+v)", bs.name, cx, cy, got, bs.id, r)
+					}
+					if !isInteractiveHit(bs.id) {
+						t.Fatalf("isInteractiveHit(%v) = false, muốn true", bs.id)
+					}
+				}
+
+				// Khi có nhiều log (40), thanh cuộn log phải xuất hiện và hit-test đúng khi cuộn tới vùng log.
+				if lc == 40 {
+					logScrollTarget := base.LogsConsole.Y + base.LogsConsole.H/2 - sz.h/2
+					scrolled := computeUILayout(sz.w, sz.h, logScrollTarget, 0, lc)
+					if scrolled.LogScrollThumb.IsEmpty() {
+						t.Fatalf("logCount=40 nhưng LogScrollThumb rỗng")
+					}
+					cx := scrolled.LogScrollThumb.X + scrolled.LogScrollThumb.W/2
+					cy := scrolled.LogScrollThumb.Y + scrolled.LogScrollThumb.H/2
+					if got := hitTestLayout(&scrolled, cx, cy); got != hitLogScrollThumb {
+						t.Fatalf("hit-test LogScrollThumb = %v, muốn hitLogScrollThumb", got)
+					}
+				}
+			})
+		}
+	}
+
+	// Kiểm tra isInteractiveHit cho các ID không tương tác (con trỏ mũi tên thường).
+	for _, id := range []uiHitID{hitNone, hitMainScrollTrack, hitLogArea} {
+		if isInteractiveHit(id) {
+			t.Fatalf("isInteractiveHit(%v) = true, muốn false", id)
+		}
+	}
+}
+
+func TestSnapshotsAndLogsEqual(t *testing.T) {
+	baseGroup := AgyGroupUISnapshot{
+		FiveHourOK:      true,
+		FiveHourPercent: 25.5,
+		FiveHourValue:   "26%",
+		FiveHourMeta:    "Còn 74%",
+		WeekOK:          true,
+		WeekPercent:     50.0,
+		WeekValue:       "50%",
+		WeekMeta:        "Còn 50%",
+		NextPingText:    "14:00",
+		LastPingText:    "09:00 15/06",
+		Pinging:         false,
+	}
+	baseSnap := UISnapshot{
+		TrayRunning:     true,
+		FiveHourOK:      true,
+		FiveHourPercent: 40.0,
+		FiveHourValue:   "40%",
+		FiveHourMeta:    "Còn 60%",
+		WeekOK:          true,
+		WeekPercent:     70.0,
+		WeekValue:       "70%",
+		WeekMeta:        "Còn 30%",
+		LocalUsageText:  "120k token",
+		NextPingText:    "15:00",
+		LastPingText:    "10:00 15/06",
+		NoticeText:      "ok",
+		NoticeIsError:   false,
+		Autostart:       true,
+		Pinging:         false,
+		Refreshing:      false,
+		UpdatedAt:       "10:30:00",
+		AgyAvailable:    true,
+		AgyNoticeText:   "ready",
+		AgyGemini:       baseGroup,
+		AgyThirdParty:   baseGroup,
+	}
+
+	if !snapshotsEqual(baseSnap, baseSnap) {
+		t.Fatal("snapshotsEqual trả false cho 2 snapshot giống hệt nhau")
+	}
+
+	// NaN == NaN trong floatEqual để tránh vẽ lại vô hạn khi gặp NaN.
+	nanA := baseSnap
+	nanB := baseSnap
+	nanA.FiveHourPercent = math.NaN()
+	nanB.FiveHourPercent = math.NaN()
+	if !snapshotsEqual(nanA, nanB) {
+		t.Fatal("snapshotsEqual phải coi NaN == NaN")
+	}
+
+	// Thay đổi từng field của UISnapshot đều phải trả false.
+	mutators := []struct {
+		name string
+		fn   func(*UISnapshot)
+	}{
+		{"TrayRunning", func(s *UISnapshot) { s.TrayRunning = !s.TrayRunning }},
+		{"FiveHourOK", func(s *UISnapshot) { s.FiveHourOK = !s.FiveHourOK }},
+		{"FiveHourPercent", func(s *UISnapshot) { s.FiveHourPercent = 41.0 }},
+		{"FiveHourValue", func(s *UISnapshot) { s.FiveHourValue = "41%" }},
+		{"FiveHourMeta", func(s *UISnapshot) { s.FiveHourMeta = "khác" }},
+		{"WeekOK", func(s *UISnapshot) { s.WeekOK = !s.WeekOK }},
+		{"WeekPercent", func(s *UISnapshot) { s.WeekPercent = 71.0 }},
+		{"WeekValue", func(s *UISnapshot) { s.WeekValue = "71%" }},
+		{"WeekMeta", func(s *UISnapshot) { s.WeekMeta = "khác" }},
+		{"LocalUsageText", func(s *UISnapshot) { s.LocalUsageText = "khác" }},
+		{"NextPingText", func(s *UISnapshot) { s.NextPingText = "16:00" }},
+		{"LastPingText", func(s *UISnapshot) { s.LastPingText = "11:00" }},
+		{"NoticeText", func(s *UISnapshot) { s.NoticeText = "lỗi" }},
+		{"NoticeIsError", func(s *UISnapshot) { s.NoticeIsError = true }},
+		{"Autostart", func(s *UISnapshot) { s.Autostart = false }},
+		{"Pinging", func(s *UISnapshot) { s.Pinging = true }},
+		{"Refreshing", func(s *UISnapshot) { s.Refreshing = true }},
+		{"UpdatedAt", func(s *UISnapshot) { s.UpdatedAt = "10:31:00" }},
+		{"AgyAvailable", func(s *UISnapshot) { s.AgyAvailable = false }},
+		{"AgyNoticeText", func(s *UISnapshot) { s.AgyNoticeText = "khác" }},
+		{"AgyGemini.FiveHourOK", func(s *UISnapshot) { s.AgyGemini.FiveHourOK = false }},
+		{"AgyGemini.FiveHourPercent", func(s *UISnapshot) { s.AgyGemini.FiveHourPercent = 99 }},
+		{"AgyGemini.FiveHourValue", func(s *UISnapshot) { s.AgyGemini.FiveHourValue = "99%" }},
+		{"AgyGemini.FiveHourMeta", func(s *UISnapshot) { s.AgyGemini.FiveHourMeta = "khác" }},
+		{"AgyGemini.WeekOK", func(s *UISnapshot) { s.AgyGemini.WeekOK = false }},
+		{"AgyGemini.WeekPercent", func(s *UISnapshot) { s.AgyGemini.WeekPercent = 99 }},
+		{"AgyGemini.WeekValue", func(s *UISnapshot) { s.AgyGemini.WeekValue = "99%" }},
+		{"AgyGemini.WeekMeta", func(s *UISnapshot) { s.AgyGemini.WeekMeta = "khác" }},
+		{"AgyGemini.NextPingText", func(s *UISnapshot) { s.AgyGemini.NextPingText = "khác" }},
+		{"AgyGemini.LastPingText", func(s *UISnapshot) { s.AgyGemini.LastPingText = "khác" }},
+		{"AgyGemini.Pinging", func(s *UISnapshot) { s.AgyGemini.Pinging = true }},
+		{"AgyThirdParty.Pinging", func(s *UISnapshot) { s.AgyThirdParty.Pinging = true }},
+	}
+	for _, m := range mutators {
+		other := baseSnap
+		m.fn(&other)
+		if snapshotsEqual(baseSnap, other) {
+			t.Errorf("snapshotsEqual trả true khi field %s đã thay đổi", m.name)
+		}
+	}
+
+	// Kiểm tra logEntriesEqual.
+	baseLogs := []LogEntry{
+		{Time: "10:00:01", Level: LogLevelInfo, Module: "ui", Message: "khởi động", Raw: "raw1"},
+		{Time: "10:00:02", Level: LogLevelError, Module: "pinger", Message: "lỗi mạng", Raw: "raw2"},
+	}
+	cloneLogs := append([]LogEntry(nil), baseLogs...)
+	if !logEntriesEqual(baseLogs, cloneLogs) {
+		t.Fatal("logEntriesEqual trả false cho 2 slice giống nhau")
+	}
+	if !logEntriesEqual(nil, []LogEntry{}) {
+		t.Fatal("logEntriesEqual phải trả true cho nil và slice rỗng")
+	}
+	if logEntriesEqual(baseLogs, baseLogs[:1]) {
+		t.Fatal("logEntriesEqual trả true khi khác độ dài")
+	}
+
+	logMutators := []struct {
+		name string
+		fn   func(*LogEntry)
+	}{
+		{"Time", func(e *LogEntry) { e.Time = "10:00:09" }},
+		{"Level", func(e *LogEntry) { e.Level = LogLevelWarn }},
+		{"Module", func(e *LogEntry) { e.Module = "scheduler" }},
+		{"Message", func(e *LogEntry) { e.Message = "khác" }},
+		{"Raw", func(e *LogEntry) { e.Raw = "raw-diff" }},
+	}
+	for _, m := range logMutators {
+		diff := append([]LogEntry(nil), baseLogs...)
+		m.fn(&diff[1])
+		if logEntriesEqual(baseLogs, diff) {
+			t.Errorf("logEntriesEqual trả true khi LogEntry.%s đã thay đổi", m.name)
+		}
+	}
+}
+
+func TestGdiplusBackBufferNoHandleLeak(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	procGetDC := user32DLL.NewProc("GetDC")
+	procReleaseDC := user32DLL.NewProc("ReleaseDC")
+	procGetGuiResources := user32DLL.NewProc("GetGuiResources")
+
+	const grGDIObjects = 0
+	getGDIHandles := func() uint32 {
+		cnt, _, _ := procGetGuiResources.Call(uintptr(windows.CurrentProcess()), grGDIObjects)
+		return uint32(cnt)
+	}
+
+	dc, _, err := procGetDC.Call(0)
+	if dc == 0 {
+		t.Fatalf("GetDC(0) thất bại: %v", err)
+	}
+	defer procReleaseDC.Call(0, dc)
+
+	p := paletteFor(ThemeDark)
+	runCycle := func() {
+		gdip, err := startGdiplus()
+		if err != nil {
+			t.Fatalf("startGdiplus thất bại: %v", err)
+		}
+
+		var bb backBuffer
+		if err := bb.Ensure(dc, 540, 820); err != nil {
+			gdip.Close()
+			t.Fatalf("backBuffer.Ensure(540, 820) thất bại: %v", err)
+		}
+
+		g, err := newGdipGraphics(bb.memDC)
+		if err != nil {
+			bb.Close()
+			gdip.Close()
+			t.Fatalf("newGdipGraphics thất bại: %v", err)
+		}
+		fonts := newGdipFontSet(bb.memDC, 96)
+
+		g.Clear(p.Canvas)
+		g.FillRect(10, 10, 100, 40, p.Surface)
+		g.FillRoundRect(20, 60, 200, 48, 8, p.Accent)
+		g.StrokeRoundRect(20, 60, 200, 48, 8, 1.5, p.Border)
+		g.FillDonutArc(120, 180, 44, 34, -90, 360, p.Track)
+		g.FillDonutArc(120, 180, 44, 34, -90, 210, p.Success)
+		g.FillCheckmark(200, 160, 18, p.AccentText)
+		g.DrawText("Claude Keeper — Tiếng Việt", 20, 250, 300, 24, fonts.Font(fontBodyBold), p.TextPrimary, textAlignLeft, true)
+		if w := g.MeasureTextWidth("14:25:36", fonts.Font(fontMono)); w <= 0 {
+			t.Fatalf("MeasureTextWidth trả về %v, muốn > 0", w)
+		}
+
+		// Đóng Graphics gắn với memDC cũ trước khi resize backBuffer, rồi tạo lại để vẽ sau resize.
+		g.Close()
+		if err := bb.Ensure(dc, 640, 900); err != nil {
+			fonts.Close()
+			bb.Close()
+			gdip.Close()
+			t.Fatalf("backBuffer.Ensure(640, 900) thất bại: %v", err)
+		}
+		g2, err := newGdipGraphics(bb.memDC)
+		if err != nil {
+			fonts.Close()
+			bb.Close()
+			gdip.Close()
+			t.Fatalf("newGdipGraphics sau resize thất bại: %v", err)
+		}
+		g2.Clear(p.Canvas)
+		g2.Close()
+
+		fonts.Close()
+		bb.Close()
+		gdip.Close()
+	}
+
+	// 1 vòng warmup để GDI+ khởi tạo pool nội bộ.
+	runCycle()
+	before := getGDIHandles()
+
+	const iterations = 40
+	for i := 0; i < iterations; i++ {
+		runCycle()
+	}
+
+	after := getGDIHandles()
+	t.Logf("GDI handle count: before=%d after=%d delta=%d (iterations=%d)", before, after, int(after)-int(before), iterations)
+	if int(after)-int(before) > 2 {
+		t.Fatalf("phát hiện rò rỉ GDI handle: before=%d, after=%d (tăng %d > 2 sau %d vòng)", before, after, int(after)-int(before), iterations)
+	}
+}
+
+func TestUILaunchSysProcAttrDoesNotHideWindow(t *testing.T) {
+	attr := uiLaunchSysProcAttr()
+	if attr == nil {
+		t.Fatal("uiLaunchSysProcAttr() trả về nil")
+	}
+	if attr.HideWindow {
+		t.Fatal("uiLaunchSysProcAttr().HideWindow = true, muốn false để tránh ẩn cửa sổ UI ở lần mở đầu tiên")
+	}
+	if attr.CreationFlags != createNoWindow {
+		t.Fatalf("uiLaunchSysProcAttr().CreationFlags = %#x, muốn %#x", attr.CreationFlags, createNoWindow)
+	}
 }

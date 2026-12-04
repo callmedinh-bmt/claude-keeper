@@ -6,7 +6,7 @@ App Windows chạy ở khay hệ thống (system tray):
 2. Hỗ trợ Antigravity CLI (`agy`): đọc quota 2 nhóm **Gemini Models** & **Claude & GPT** (5h + tuần) qua `agy usage --json` và tự động mở phiên 5 giờ cho từng nhóm khi hết hạn.
 3. Hiện usage (token) của phiên 5 giờ hiện tại, đọc từ `%USERPROFILE%\.claude\projects\**\*.jsonl`.
 4. Hiện % usage phiên 5h và tuần lấy từ server (xem mục dưới); icon khay đổi màu theo % phiên 5h: xanh < 50%, vàng 50–80%, đỏ > 80%.
-5. Cửa sổ bảng điều khiển `gogpu/ui` (hỗ trợ Dark / Light mode): mở từ mục "Mở bảng điều khiển" trên menu khay, chạy lại app khi đã có bản chạy nền, hoặc dùng cờ `-ui`. Đóng cửa sổ chỉ tắt giao diện, khay hệ thống vẫn chạy nền giữ phiên 5h.
+5. Cửa sổ bảng điều khiển Win32 GDI/GDI+ (hỗ trợ Dark / Light mode): mở từ mục "Mở bảng điều khiển" trên menu khay, chạy lại app khi đã có bản chạy nền, hoặc dùng cờ `-ui`. Đóng cửa sổ chỉ tắt giao diện, khay hệ thống vẫn chạy nền giữ phiên 5h.
 
 ## Cần cài
 
@@ -20,7 +20,7 @@ App Windows chạy ở khay hệ thống (system tray):
 ```powershell
 make          # xem danh sách target
 make run      # chạy khi dev (log hiện ra console)
-make run-ui   # mở trực tiếp cửa sổ giao diện gogpu/ui (dev)
+make run-ui   # mở trực tiếp cửa sổ giao diện Win32 GDI/GDI+ (dev)
 make check    # fmt + vet + test
 make build    # bin\claude-keeper.exe (CGO_ENABLED=0, windowsgui, không có cửa sổ đen)
 make install  # build + copy vào %LOCALAPPDATA%\claude-keeper\
@@ -31,7 +31,7 @@ make clean
 Sau `make install`, app được cài tại `%LOCALAPPDATA%\claude-keeper\claude-keeper.exe`:
 
 1. **Khởi chạy nền (khay hệ thống):** chạy `%LOCALAPPDATA%\claude-keeper\claude-keeper.exe`, sau đó bấm chuột phải vào icon ở khay và tick **"Tự chạy khi bật máy"**.
-2. **Mở giao diện bảng điều khiển (UI `gogpu/ui`):** dùng 1 trong 3 cách sau:
+2. **Mở giao diện bảng điều khiển (UI Win32 GDI/GDI+):** dùng 1 trong 3 cách sau:
    - Bấm chuột phải vào icon ở khay hệ thống → chọn **"Mở bảng điều khiển"**.
    - Chạy lại `%LOCALAPPDATA%\claude-keeper\claude-keeper.exe` lần thứ 2 khi bản nền đang chạy (tự mở hoặc đưa cửa sổ UI lên trước).
    - Chạy trực tiếp `%LOCALAPPDATA%\claude-keeper\claude-keeper.exe -ui` (có thể tạo shortcut gắn cờ `-ui`).

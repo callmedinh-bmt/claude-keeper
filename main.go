@@ -30,7 +30,7 @@ func main() {
 	pingOnce := flag.Bool("ping", false, "gửi 1 tin rồi thoát (để test, không mở khay)")
 	pingAgyOnce := flag.Bool("ping-agy", false, "gửi 1 tin Antigravity (Gemini + Claude/GPT) rồi thoát")
 	showUsage := flag.Bool("usage", false, "in usage phiên hiện tại rồi thoát")
-	openUI := flag.Bool("ui", false, "mở cửa sổ giao diện gogpu/ui")
+	openUI := flag.Bool("ui", false, "mở cửa sổ giao diện Win32 GDI/GDI+")
 	flag.Parse()
 
 	closer, err := initLogger()
@@ -116,6 +116,12 @@ func isTrayRunning() bool {
 	return true
 }
 
+// uiLaunchSysProcAttr tạo SysProcAttr cho tiến trình UI con: không tạo cửa sổ console
+// nhưng tuyệt đối không đặt HideWindow=true (vì STARTF_USESHOWWINDOW+SW_HIDE sẽ ẩn cửa sổ GUI lần đầu).
+func uiLaunchSysProcAttr() *syscall.SysProcAttr {
+	return &syscall.SysProcAttr{CreationFlags: createNoWindow}
+}
+
 // launchUIProcess mở cửa sổ giao diện ở tiến trình riêng để tách vòng lặp sự kiện với khay hệ thống.
 func launchUIProcess() error {
 	exe, err := os.Executable()
@@ -123,8 +129,14 @@ func launchUIProcess() error {
 		return fmt.Errorf("không lấy được đường dẫn file thực thi: %w", err)
 	}
 	cmd := exec.Command(exe, "-ui")
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
-	return cmd.Start()
+	cmd.SysProcAttr = uiLaunchSysProcAttr()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	if cmd.Process != nil {
+		allowSetForegroundWindow(uint32(cmd.Process.Pid))
+	}
+	return nil
 }
 
 func runPingOnce(store *StateStore) {

@@ -7,11 +7,6 @@ import (
 	"os"
 	"strings"
 	"time"
-
-	"github.com/gogpu/ui/event"
-	"github.com/gogpu/ui/geometry"
-	"github.com/gogpu/ui/state"
-	"github.com/gogpu/ui/widget"
 )
 
 // LogLevel biểu diễn mức độ của một dòng nhật ký slog.
@@ -39,20 +34,11 @@ type logKV struct {
 }
 
 const (
-	maxLogTailBytes  int64   = 32 * 1024
-	logRowHeight     float32 = 22
-	logPadX          float32 = 8
-	logPadY          float32 = 6
-	logMinHeight     float32 = 60
-	logDefaultWidth  float32 = 440
-	logFontSize      float32 = 12
-	logEmptyFontSize float32 = 12
-	logColGap        float32 = 6
-)
-
-var (
-	_ widget.Widget    = (*logViewWidget)(nil)
-	_ widget.Lifecycle = (*logViewWidget)(nil)
+	maxLogTailBytes int64   = 32 * 1024
+	logRowHeight    float32 = 22
+	logPadX         float32 = 8
+	logPadY         float32 = 6
+	logColGap       float32 = 6
 )
 
 // ParseLogLine tách một dòng log định dạng slog.NewTextHandler thành LogEntry.
@@ -283,7 +269,7 @@ func ReadRecentLogs(path string, maxLines int) []LogEntry {
 }
 
 // logLevelColor chọn màu hiển thị tương ứng với mức log trên palette hiện tại.
-func logLevelColor(level LogLevel, p uiPalette) widget.Color {
+func logLevelColor(level LogLevel, p uiPalette) UIColor {
 	switch level {
 	case LogLevelError:
 		return p.Danger
@@ -298,129 +284,48 @@ func logLevelColor(level LogLevel, p uiPalette) widget.Color {
 	}
 }
 
-// logViewWidget vẽ danh sách LogEntry có màu theo mức độ, tự cập nhật khi signal thay đổi.
-type logViewWidget struct {
-	widget.WidgetBase
-	entriesSig state.Signal[[]LogEntry]
-	palette    uiPalette
-}
-
-func newLogViewWidget(entriesSig state.Signal[[]LogEntry], p uiPalette) *logViewWidget {
-	w := &logViewWidget{
-		entriesSig: entriesSig,
-		palette:    p,
-	}
-	w.SetVisible(true)
-	w.SetEnabled(true)
-	return w
-}
-
-func (w *logViewWidget) Mount(ctx widget.Context) {
-	if w.entriesSig == nil || ctx == nil {
-		return
-	}
-	sched := ctx.Scheduler()
-	if sched == nil {
-		return
-	}
-	b := state.BindToScheduler(w.entriesSig, w, sched)
-	w.AddBinding(b)
-}
-
-func (w *logViewWidget) Unmount() {}
-
-func (w *logViewWidget) Event(_ widget.Context, _ event.Event) bool {
-	return false
-}
-
-func (w *logViewWidget) Children() []widget.Widget {
-	return nil
-}
-
-func (w *logViewWidget) Layout(_ widget.Context, constraints geometry.Constraints) geometry.Size {
-	width := logDefaultWidth
-	if !math.IsInf(float64(constraints.MaxWidth), 0) && !math.IsNaN(float64(constraints.MaxWidth)) && constraints.MaxWidth > 0 {
-		width = constraints.MaxWidth
-	}
-	var count int
-	if w.entriesSig != nil {
-		count = len(w.entriesSig.Get())
-	}
-	height := float32(count)*logRowHeight + logPadY*2
-	if height < logMinHeight {
-		height = logMinHeight
-	}
-	return constraints.Constrain(geometry.Sz(width, height))
-}
-
-func (w *logViewWidget) Draw(_ widget.Context, canvas widget.Canvas) {
-	if !w.IsVisible() {
-		return
-	}
-	bounds := w.Bounds()
-	if bounds.IsEmpty() {
-		return
-	}
-	canvas.PushClip(bounds)
-	defer canvas.PopClip()
-
-	var entries []LogEntry
-	if w.entriesSig != nil {
-		entries = w.entriesSig.Get()
-	}
-	if len(entries) == 0 {
-		emptyRect := geometry.NewRect(bounds.Min.X+logPadX, bounds.Min.Y+logPadY, max(bounds.Width()-logPadX*2, 0), logRowHeight)
-		canvas.DrawText("Chưa có nhật ký hoạt động", emptyRect, logEmptyFontSize, w.palette.TextMuted, false, widget.TextAlignLeft)
-		return
-	}
-
-	startX := bounds.Min.X + logPadX
-	maxX := bounds.Max.X - logPadX
-	for i, e := range entries {
-		y := bounds.Min.Y + logPadY + float32(i)*logRowHeight
-		if y+logRowHeight < bounds.Min.Y || y > bounds.Max.Y {
-			continue
-		}
-		w.drawLogRow(canvas, e, startX, y, maxX)
-	}
-}
-
-func (w *logViewWidget) drawLogRow(canvas widget.Canvas, e LogEntry, startX, y, maxX float32) {
-	x := startX
-	if e.Time != "" {
-		tw := canvas.MeasureText(e.Time, logFontSize, false)
-		canvas.DrawText(e.Time, geometry.NewRect(x, y, tw+2, logRowHeight), logFontSize, w.palette.TextMuted, false, widget.TextAlignLeft)
-		x += tw + logColGap
-	}
-
-	lvl := string(e.Level)
-	if lvl == "" {
-		lvl = string(LogLevelInfo)
-	}
-	lw := canvas.MeasureText(lvl, logFontSize, true)
-	canvas.DrawText(lvl, geometry.NewRect(x, y, lw+2, logRowHeight), logFontSize, logLevelColor(e.Level, w.palette), true, widget.TextAlignLeft)
-	x += lw + logColGap
-
-	if e.Module != "" {
-		mod := "[" + e.Module + "]"
-		mw := canvas.MeasureText(mod, logFontSize, false)
-		canvas.DrawText(mod, geometry.NewRect(x, y, mw+2, logRowHeight), logFontSize, w.palette.Accent, false, widget.TextAlignLeft)
-		x += mw + logColGap
-	}
-
-	rem := maxX - x
-	if rem > 0 && e.Message != "" {
-		canvas.DrawText(e.Message, geometry.NewRect(x, y, rem, logRowHeight), logFontSize, w.messageColor(e.Level), false, widget.TextAlignLeft)
-	}
-}
-
-func (w *logViewWidget) messageColor(level LogLevel) widget.Color {
+// logMessageColor chọn màu nội dung thông điệp theo mức log.
+func logMessageColor(level LogLevel, p uiPalette) UIColor {
 	switch level {
 	case LogLevelError:
-		return w.palette.ErrorText
+		return p.ErrorText
 	case LogLevelWarn:
-		return w.palette.NoticeText
+		return p.NoticeText
 	default:
-		return w.palette.TextPrimary
+		return p.TextPrimary
 	}
+}
+
+// visibleLogRange tính nửa khoảng chỉ số [start, end) các dòng log nằm trong vùng nhìn thấy.
+func visibleLogRange(total int, scrollY, viewportHeight float32) (start, end int) {
+	if total <= 0 {
+		return 0, 0
+	}
+	vp := float64(viewportHeight)
+	if viewportHeight <= 0 || math.IsNaN(vp) || math.IsInf(vp, 0) {
+		return 0, total
+	}
+	sy := float64(scrollY)
+	if math.IsNaN(sy) || scrollY < 0 {
+		scrollY = 0
+	} else if math.IsInf(sy, 1) {
+		return total, total
+	}
+
+	firstF := math.Floor(float64(scrollY) / float64(logRowHeight))
+	first := clampLogIndex(firstF, 0, total)
+
+	lastF := math.Ceil((float64(scrollY) + float64(viewportHeight)) / float64(logRowHeight))
+	last := clampLogIndex(lastF, first, total)
+	return first, last
+}
+
+func clampLogIndex(val float64, minVal, maxVal int) int {
+	if math.IsNaN(val) || val <= float64(minVal) {
+		return minVal
+	}
+	if val >= float64(maxVal) {
+		return maxVal
+	}
+	return int(val)
 }
